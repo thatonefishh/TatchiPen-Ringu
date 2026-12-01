@@ -478,13 +478,10 @@
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Grid Width="28" Height="28" Margin="0,0,10,0" VerticalAlignment="Center">
-                        <Ellipse Stroke="#00C8A8" StrokeThickness="2.5" Fill="#121A28" />
-                        <Ellipse Width="7.5" Height="7.5" Fill="#00C8A8" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                    </Grid>
+                    <Image x:Name="HeaderAppIcon" Width="32" Height="32" Margin="0,0,10,0" VerticalAlignment="Center" RenderOptions.BitmapScalingMode="HighQuality" />
                     <TextBlock Text="TatchiPen Ringu" FontSize="20" FontWeight="Bold" Foreground="#F8FAFC" VerticalAlignment="Center" />
                     <Border Background="#13252C" BorderBrush="#1F4D4A" BorderThickness="1" CornerRadius="6" Padding="7,2" Margin="10,0,0,0" VerticalAlignment="Center">
-                        <TextBlock x:Name="VersionBadge" Text="v1.2.0" FontSize="11.5" Foreground="#5EEAD4" FontWeight="SemiBold" />
+                        <TextBlock x:Name="VersionBadge" Text="v1.3.0" FontSize="11.5" Foreground="#5EEAD4" FontWeight="SemiBold" />
                     </Border>
                     <Border x:Name="HeaderStatusBadge" Background="#12241F" BorderBrush="#1F5642" BorderThickness="1" CornerRadius="99" Padding="9,3" Margin="10,0,0,0" VerticalAlignment="Center">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">

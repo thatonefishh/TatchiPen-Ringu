@@ -64,16 +64,30 @@ public partial class App : Application
         };
 
         AppPaths.EnsureDirectories();
+        bool isFirstRun = !System.IO.File.Exists(AppPaths.SettingsFile);
         _settings = AppSettings.Load();
+        if (isFirstRun)
+        {
+            // Respect the user's "Run on Windows startup" choice made in the Windows Setup wizard.
+            _settings.StartWithWindows = StartupManager.IsEnabled();
+            _settings.Save();
+        }
+        else if (StartupManager.IsEnabled())
+        {
+            // Keep existing startup registry path synced if the user reinstalled to a new location.
+            _settings.StartWithWindows = true;
+            StartupManager.SetEnabled(true);
+        }
+        else if (_settings.StartWithWindows)
+        {
+            // Startup entry was removed externally (e.g., Task Manager or Setup wizard) — honor that choice.
+            _settings.StartWithWindows = false;
+            _settings.Save();
+        }
         _ringLayout = RingLayoutStore.Load();
         AppLogger.Info($"{AppPaths.AppDisplayName} v{AppPaths.CurrentVersion} starting (args={string.Join(' ', e.Args)})");
 
         _setupResult = XournalConfigManager.EnsureBridgeInstalledAndEnabled();
-
-        if (_settings.StartWithWindows)
-        {
-            StartupManager.SetEnabled(true);
-        }
 
         _bridge = new XournalBridgeService();
         _touchKeyboard = new TouchKeyboardService();

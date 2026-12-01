@@ -70,6 +70,7 @@ public partial class MainWindow : Window
         _updater = updater;
 
         InitializeComponent();
+        LoadWindowBrandingIcon();
 
         VersionBadge.Text = $"v{AppPaths.CurrentVersion}";
         UpdateVersionLine.Text = $"Installed Version: v{AppPaths.CurrentVersion}  •  {AppPaths.AiAttributionText}";
@@ -92,6 +93,26 @@ public partial class MainWindow : Window
     }
 
     public void AllowClose() => _allowRealClose = true;
+
+    private void LoadWindowBrandingIcon()
+    {
+        try
+        {
+            using var stream = typeof(MainWindow).Assembly.GetManifestResourceStream("TatchiPenRingu.Resources.TatchiPenRingu.png");
+            if (stream is null) return;
+
+            var bmp = new System.Windows.Media.Imaging.BitmapImage();
+            bmp.BeginInit();
+            bmp.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+            bmp.StreamSource = stream;
+            bmp.EndInit();
+            bmp.Freeze();
+
+            Icon = bmp;
+            HeaderAppIcon.Source = bmp;
+        }
+        catch { }
+    }
 
     public void SelectTab(int index)
     {

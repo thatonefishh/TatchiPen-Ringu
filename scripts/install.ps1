@@ -1,5 +1,5 @@
 param(
-    [string]$Version = '1.2.0',
+    [string]$Version = '1.3.0',
     [switch]$NoLaunch
 )
 
@@ -9,11 +9,11 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 if ($LASTEXITCODE -ne 0) { throw "Packaging failed." }
 
 $setupPath = Join-Path $repoRoot "dist\TatchiPenRingu-Setup-v$Version.exe"
-Write-Host "Installing TatchiPen Ringu via packaged installer ($setupPath)..." -ForegroundColor Cyan
-$proc = Start-Process -FilePath $setupPath -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="autostart"' -Wait -PassThru
+Write-Host "Installing TatchiPen Ringu via Inno Setup installer ($setupPath)..." -ForegroundColor Cyan
+$proc = Start-Process -FilePath $setupPath -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="startmenuicon,autostart"' -Wait -PassThru
 if ($proc.ExitCode -ne 0) { throw "Installer exited with code $($proc.ExitCode)." }
 
-$installedExe = Join-Path $env:LOCALAPPDATA 'Programs\TatchiPenRingu\TatchiPenRingu.exe'
+$installedExe = Join-Path $env:LOCALAPPDATA 'Programs\TatchiPen Ringu\TatchiPenRingu.exe'
 if (-not (Test-Path $installedExe)) { throw "Installed executable missing at $installedExe" }
 Write-Host "Installed cleanly to $installedExe" -ForegroundColor Green
 

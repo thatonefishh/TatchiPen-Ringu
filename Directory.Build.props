@@ -1,0 +1,11 @@
+<Project>
+  <PropertyGroup>
+    <!-- Strip local machine / username paths from compiled binaries -->
+    <Deterministic>true</Deterministic>
+    <PathMap>$(MSBuildThisFileDirectory)=/src</PathMap>
+
+    <!-- Safely ignore Google Drive for Desktop hidden sync/temp files and OS metadata during builds -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);**\.tmp.drivedownload\**;**\.tmp.driveupload\**;**\.tmp.drive*\**;**\*.tmp.drivedownload;**\*.tmp.driveupload;**\desktop.ini;**\Desktop.ini;**\Thumbs.db;**\.DS_Store;**\~$*;**\*.gdoc;**\*.gsheet;**\*.gslides</DefaultItemExcludes>
+    <DefaultExcludesInProjectFolder>$(DefaultExcludesInProjectFolder);.tmp.drivedownload\**;.tmp.driveupload\**;.tmp.drive*\**;desktop.ini;Desktop.ini;Thumbs.db;.DS_Store</DefaultExcludesInProjectFolder>
+  </PropertyGroup>
+</Project>

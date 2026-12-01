@@ -6,7 +6,7 @@ public static class AppPaths
 {
     public const string AppDisplayName = "TatchiPen Ringu";
     public const string AppInternalName = "TatchiPenRingu";
-    public const string CurrentVersion = "1.2.0";
+    public const string CurrentVersion = "1.3.0";
     public const string GitHubOwner = "thatonefishh";
     public const string GitHubRepo = "TatchiPen-Ringu";
     public const string GitHubRepoUrl = $"https://github.com/{GitHubOwner}/{GitHubRepo}";
@@ -25,7 +25,7 @@ public static class AppPaths
     public static string SettingsFile => Path.Combine(DataDir, "settings.json");
     public static string RingLayoutFile => Path.Combine(DataDir, "ring-layout.json");
     public static string UpdateDir => Path.Combine(DataDir, "update");
-    public static string InstallDir => Path.Combine(LocalAppData, "Programs", AppInternalName);
+    public static string InstallDir => Path.Combine(LocalAppData, "Programs", AppDisplayName);
     public static string InstalledExePath => Path.Combine(InstallDir, "TatchiPenRingu.exe");
 
     // Xournal++ paths on Windows

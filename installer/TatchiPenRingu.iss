@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.0"
+  #define MyAppVersion "1.3.0"
 #endif
 
 #define MyAppName "TatchiPen Ringu"
@@ -17,35 +17,50 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}/issues
 AppUpdatesURL={#MyAppURL}/releases
-DefaultDirName={localappdata}\Programs\{#MyAppInternalName}
-DisableProgramGroupPage=yes
+AppComments=Lightweight Windows 11 Stylus Action Ring for Xournal++ (Made with AI)
+DefaultDirName={localappdata}\Programs\{#MyAppName}
+DefaultGroupName={#MyAppName}
+AllowNoIcons=yes
+DisableWelcomePage=no
+DisableDirPage=no
+DisableProgramGroupPage=no
+DisableReadyPage=no
 PrivilegesRequired=lowest
 OutputDir=..\dist
 OutputBaseFilename=TatchiPenRingu-Setup-v{#MyAppVersion}
+SetupIconFile=..\assets\TatchiPenRingu.ico
+WizardStyle=modern
 Compression=lzma2/max
 SolidCompression=yes
-WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 AppMutex=Local\TatchiPenRingu_SingleInstance_Mutex_v1
 CloseApplications=force
 RestartApplications=no
+CreateUninstallRegKey=yes
 UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
+VersionInfoVersion={#MyAppVersion}.0
+VersionInfoProductName={#MyAppName}
+VersionInfoCompany={#MyAppPublisher}
+VersionInfoDescription={#MyAppName} Setup
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "autostart"; Description: "Run {#MyAppName} automatically on Windows startup (minimized to tray)"; GroupDescription: "Startup:"
-Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
+Name: "startmenuicon"; Description: "Create a &Start Menu shortcut"; GroupDescription: "Shortcuts:"
+Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
+Name: "autostart"; Description: "Run {#MyAppName} automatically when &Windows starts (minimized to tray)"; GroupDescription: "Startup:"
 
 [Files]
-Source: "..\publish\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\publish\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion; Excludes: ".tmp.drive*,desktop.ini,Thumbs.db"
+Source: "..\assets\TatchiPenRingu.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\TatchiPenRingu.ico"; Comment: "Launch TatchiPen Ringu Stylus Action Ring"; Tasks: startmenuicon
+Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"; IconFilename: "{app}\TatchiPenRingu.ico"; Tasks: startmenuicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\TatchiPenRingu.ico"; Comment: "Launch TatchiPen Ringu Stylus Action Ring"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#MyAppInternalName}"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Tasks: autostart; Flags: uninsdeletevalue
@@ -56,3 +71,65 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "--minimized"; Description: "Laun
 
 [UninstallRun]
 Filename: "taskkill.exe"; Parameters: "/IM {#MyAppExeName} /F"; Flags: runhidden; RunOnceId: "KillTatchiPenRingu"
+
+[UninstallDelete]
+Type: files; Name: "{autoprograms}\{#MyAppName}.lnk"
+Type: files; Name: "{autodesktop}\{#MyAppName}.lnk"
+Type: dirifempty; Name: "{app}"
+
+[Code]
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  LegacyDir: String;
+  LegacyStartLink: String;
+begin
+  if CurStep = ssInstall then
+  begin
+    // Remove pre-v1.3.0 install folder (without space) if migrating cleanly into the new location
+    LegacyDir := ExpandConstant('{localappdata}\Programs\TatchiPenRingu');
+    if (CompareText(LegacyDir, ExpandConstant('{app}')) <> 0) and DirExists(LegacyDir) then
+    begin
+      DelTree(LegacyDir, True, True, True);
+    end;
+
+    // Remove legacy flat Start Menu shortcut if upgrading to a Start Menu folder
+    LegacyStartLink := ExpandConstant('{autoprograms}\TatchiPen Ringu.lnk');
+    if FileExists(LegacyStartLink) then
+    begin
+      DeleteFile(LegacyStartLink);
+    end;
+  end;
+
+  if CurStep = ssPostInstall then
+  begin
+    // Respect unchecked "Run on Startup" task even on upgrades
+    if not WizardIsTaskSelected('autostart') then
+    begin
+      RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#MyAppInternalName}');
+    end;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  DataDir: String;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    // Always remove Windows startup entry even if enabled later in-app
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#MyAppInternalName}');
+  end;
+
+  if CurUninstallStep = usPostUninstall then
+  begin
+    DataDir := ExpandConstant('{localappdata}\{#MyAppInternalName}');
+    if DirExists(DataDir) and (not UninstallSilent) then
+    begin
+      if MsgBox('Do you also want to remove your saved TatchiPen Ringu settings and custom ring layout?',
+                mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+      begin
+        DelTree(DataDir, True, True, True);
+      end;
+    end;
+  end;
+end;

@@ -16,3 +16,32 @@ TestResults/
 *.log
 *.bak
 *.tmp
+
+# Google Drive for Desktop sync & hidden temporary files
+.tmp.drivedownload/
+.tmp.driveupload/
+**/.tmp.drivedownload/
+**/.tmp.driveupload/
+*.tmp.drivedownload
+*.tmp.driveupload
+.tmp.drive*
+**/.tmp.drive*
+*.gdoc
+*.gsheet
+*.gslides
+*.gdraw
+*.gform
+*.gshortcut
+*.gsite
+.gd
+
+# Windows / macOS Explorer & cloud sync metadata
+desktop.ini
+Desktop.ini
+**/desktop.ini
+**/Desktop.ini
+Thumbs.db
+ehthumbs.db
+.DS_Store
+Icon?
+~$*

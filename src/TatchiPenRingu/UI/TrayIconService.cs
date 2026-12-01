@@ -117,41 +117,89 @@ public sealed class TrayIconService : IDisposable
 
     public static Icon CreateRingIcon(bool scrollLocked, bool paused)
     {
-        using var bmp = new Bitmap(32, 32);
-        using (var g = Graphics.FromImage(bmp))
+        try
+        {
+            var asm = typeof(TrayIconService).Assembly;
+
+            // Default active state: load the native multi-size ICO at exact system tray DPI size
+            if (!scrollLocked && !paused)
+            {
+                using var icoStream = asm.GetManifestResourceStream("TatchiPenRingu.Resources.TatchiPenRingu.ico");
+                if (icoStream is not null)
+                {
+                    using var sized = new Icon(icoStream, SystemInformation.SmallIconSize);
+                    return (Icon)sized.Clone();
+                }
+            }
+
+            // Locked / Paused state: render crisp embedded app PNG + subtle corner status badge
+            using var pngStream = asm.GetManifestResourceStream("TatchiPenRingu.Resources.TatchiPenRingu.png");
+            if (pngStream is not null)
+            {
+                int sz = Math.Max(32, SystemInformation.SmallIconSize.Width);
+                using var srcImg = Image.FromStream(pngStream);
+                using var bmp = new Bitmap(sz, sz, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(Color.Transparent);
+                    g.CompositingQuality = CompositingQuality.HighQuality;
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.DrawImage(srcImg, 0, 0, sz, sz);
+
+                    int dot = Math.Max(9, sz / 3);
+                    int pad = 1;
+                    int x = sz - dot - pad;
+                    int y = sz - dot - pad;
+                    Color badgeColor = scrollLocked
+                        ? Color.FromArgb(255, 245, 158, 11)   // Amber = Scroll/Zoom Lock ON
+                        : Color.FromArgb(255, 148, 163, 184); // Slate = Triggers Paused
+
+                    using var rimBrush = new SolidBrush(Color.FromArgb(255, 13, 17, 24));
+                    g.FillEllipse(rimBrush, x - 2, y - 2, dot + 4, dot + 4);
+                    using var dotBrush = new SolidBrush(badgeColor);
+                    g.FillEllipse(dotBrush, x, y, dot, dot);
+                }
+
+                IntPtr hIcon = bmp.GetHicon();
+                try
+                {
+                    using var temp = Icon.FromHandle(hIcon);
+                    return (Icon)temp.Clone();
+                }
+                finally
+                {
+                    Win32.DestroyIcon(hIcon);
+                }
+            }
+        }
+        catch { }
+
+        // Fallback vector icon if embedded resource is unavailable
+        using var fallback = new Bitmap(32, 32);
+        using (var g = Graphics.FromImage(fallback))
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Color.Transparent);
-
             using var bgBrush = new SolidBrush(Color.FromArgb(248, 18, 23, 33));
             g.FillEllipse(bgBrush, 1, 1, 30, 30);
-
             Color accent = paused
                 ? Color.FromArgb(255, 148, 163, 184)
                 : (scrollLocked ? Color.FromArgb(255, 245, 158, 11) : Color.FromArgb(255, 0, 200, 168));
-
             using var ringPen = new Pen(accent, 2.8f);
             g.DrawEllipse(ringPen, 4, 4, 24, 24);
-
-            using var dotBrush = new SolidBrush(Color.White);
-            g.FillEllipse(dotBrush, 14, 2, 4, 4);
-            g.FillEllipse(dotBrush, 26, 14, 4, 4);
-            g.FillEllipse(dotBrush, 14, 26, 4, 4);
-            g.FillEllipse(dotBrush, 2, 14, 4, 4);
-
-            using var centerBrush = new SolidBrush(accent);
-            g.FillEllipse(centerBrush, 12, 12, 8, 8);
         }
 
-        IntPtr hIcon = bmp.GetHicon();
+        IntPtr hFallback = fallback.GetHicon();
         try
         {
-            using var temp = Icon.FromHandle(hIcon);
+            using var temp = Icon.FromHandle(hFallback);
             return (Icon)temp.Clone();
         }
         finally
         {
-            Win32.DestroyIcon(hIcon);
+            Win32.DestroyIcon(hFallback);
         }
     }
 

@@ -45,8 +45,11 @@ public static class StartupManager
 
             if (enable)
             {
+                var currentExe = Environment.ProcessPath;
                 var exePath = exePathOverride
-                    ?? (File.Exists(AppPaths.InstalledExePath) ? AppPaths.InstalledExePath : Environment.ProcessPath);
+                    ?? (!string.IsNullOrWhiteSpace(currentExe) && File.Exists(currentExe)
+                        ? currentExe
+                        : AppPaths.InstalledExePath);
                 if (string.IsNullOrWhiteSpace(exePath)) return false;
 
                 key.SetValue(ValueName, $"\"{exePath}\" --minimized", RegistryValueKind.String);

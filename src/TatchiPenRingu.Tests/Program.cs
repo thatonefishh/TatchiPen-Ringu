@@ -22,7 +22,7 @@ internal static class Program
     [STAThread]
     private static int Main()
     {
-        Console.WriteLine("=== TatchiPen Ringu v1.2.0 Comprehensive Automated Test Suite ===");
+        Console.WriteLine("=== TatchiPen Ringu v1.3.0 Comprehensive Automated Test Suite ===");
 
         // New v1.2.0 Security, Hover Pen-Tip Coordinates & Hardening Tests
         Run("HID Pen Coords: Exact normalized digitizer-to-screen rotation mapping (0/90/180/270 deg)", TestHidDigitizerRotationMapping);
@@ -633,8 +633,8 @@ internal static class Program
         Assert(!InputSanitizer.TryValidateXournalCommand("pen_color", "0xff0000|undo", "", out _), "Pipe injection in arg blocked");
         Assert(!InputSanitizer.TryValidateXournalCommand("unknown_cmd", "", "", out _), "Unknown Xournal command blocked");
 
-        Assert(InputSanitizer.IsSafeDeviceInstanceId(@"HID\ELAN2514&COL01\5&1EDEBB3&0&0000"), "Valid touchscreen ID passes");
-        Assert(!InputSanitizer.IsSafeDeviceInstanceId(@"HID\ELAN2514&COL04\5&1EDEBB3&0&0003"), "Stylus COL04 ID must be rejected");
+        Assert(InputSanitizer.IsSafeDeviceInstanceId(@"HID\VID_04F3&PID_2514&COL01\5&1234ABCD&0&0000"), "Valid touchscreen ID passes");
+        Assert(!InputSanitizer.IsSafeDeviceInstanceId(@"HID\VID_04F3&PID_2514&COL04\5&1234ABCD&0&0003"), "Stylus COL04 ID must be rejected");
         Assert(!InputSanitizer.IsSafeDeviceInstanceId(@"HID\X & calc.exe"), "Injected device ID must be rejected");
 
         var unsafeLayout = DefaultRingLayout.CreateDefaultItems();
@@ -748,6 +748,21 @@ internal static class Program
         var snapDir = Environment.GetEnvironmentVariable("TATCHIPEN_RENDER_DIR");
         if (!string.IsNullOrWhiteSpace(snapDir))
             Directory.CreateDirectory(snapDir);
+
+        // 0. Verify embedded multi-size app icon (.ico) & transparent PNG resources load cleanly
+        using (var ico = TrayIconService.CreateRingIcon(scrollLocked: false, paused: false))
+            Assert(ico.Width >= 16 && ico.Height >= 16, "Active tray icon must load from embedded multi-size ICO");
+        using (var icoLocked = TrayIconService.CreateRingIcon(scrollLocked: true, paused: false))
+            Assert(icoLocked.Width >= 16 && icoLocked.Height >= 16, "Locked tray icon must render cleanly");
+        using (var icoStream = typeof(TrayIconService).Assembly.GetManifestResourceStream("TatchiPenRingu.Resources.TatchiPenRingu.ico"))
+        {
+            Assert(icoStream is not null, "Embedded TatchiPenRingu.ico resource must exist");
+            using var br = new BinaryReader(icoStream!);
+            ushort reserved = br.ReadUInt16();
+            ushort type = br.ReadUInt16();
+            ushort count = br.ReadUInt16();
+            Assert(reserved == 0 && type == 1 && count >= 6, $"ICO must be valid multi-size icon (>=6 frames), got type={type} count={count}");
+        }
 
         // 1. Instantiate 5-tab dark MainWindow & verify all tabs render cleanly
         var mainWin = new MainWindow(settings, items, hook, bridge, scrollLock, kb, updater);
