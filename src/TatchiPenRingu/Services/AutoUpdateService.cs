@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
@@ -24,17 +25,28 @@ public sealed record UpdateCheckResult(
 public sealed record UpdateApplyResult(bool Success, string Message, bool RequiresRestart);
 
 /// <summary>
-/// Safe GitHub Releases auto-updater for TatchiPen Ringu (thatonefishh/TatchiPen-Ringu).
-/// Verifies SHA-256 checksums, validates --healthcheck before and after atomic swap, backs up the existing install,
-/// and automatically rolls back if an updated version fails to start.
+/// Hardened GitHub Releases auto-updater for TatchiPen Ringu (thatonefishh/TatchiPen-Ringu):
+/// - Strictly enforces HTTPS + pinned GitHub host allowlist across ALL redirects.
+/// - Requires mandatory SHA-256 checksum verification before extracting or launching anything.
+/// - Protects ZIP extraction against Zip-Slip path traversal and unexpected file types.
+/// - Validates PE header + pre/post-swap --healthcheck with isolated staging directories and automatic rollback.
 /// </summary>
 public sealed class AutoUpdateService
 {
     private static readonly HttpClient Http = CreateHttpClient();
+    private static readonly HashSet<string> AllowedZipExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".exe", ".dll", ".json", ".pdb"
+    };
 
     private static HttpClient CreateHttpClient()
     {
-        var client = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+        var handler = new HttpClientHandler
+        {
+            AllowAutoRedirect = false,
+            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
+        };
+        var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(25) };
         client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue(AppPaths.AppInternalName, AppPaths.CurrentVersion));
         client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
         return client;
@@ -45,7 +57,7 @@ public sealed class AutoUpdateService
         string apiUrl = $"https://api.github.com/repos/{AppPaths.GitHubOwner}/{AppPaths.GitHubRepo}/releases/latest";
         try
         {
-            using var resp = await Http.GetAsync(apiUrl, ct).ConfigureAwait(false);
+            using var resp = await SendVerifiedHttpsGetAsync(apiUrl, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
                 return new UpdateCheckResult(
@@ -76,6 +88,8 @@ public sealed class AutoUpdateService
         string latest = NormalizeVersion(tagName);
         string notes = root.TryGetProperty("body", out var bodyEl) ? (bodyEl.GetString() ?? "") : "";
         string htmlUrl = root.TryGetProperty("html_url", out var urlEl) ? (urlEl.GetString() ?? "") : "";
+        if (!InputSanitizer.TryValidateTrustedGitHubHttpsUrl(htmlUrl, out _))
+            htmlUrl = $"{AppPaths.GitHubRepoUrl}/releases";
 
         string? zipUrl = null;
         string? setupUrl = null;
@@ -86,6 +100,11 @@ public sealed class AutoUpdateService
             {
                 var name = asset.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? "") : "";
                 var dl = asset.TryGetProperty("browser_download_url", out var dEl) ? dEl.GetString() : null;
+
+                // Strictly reject non-HTTPS or non-GitHub asset URLs!
+                if (!InputSanitizer.TryValidateTrustedGitHubHttpsUrl(dl, out _))
+                    continue;
+
                 if (name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) && name.Contains("TatchiPenRingu", StringComparison.OrdinalIgnoreCase))
                 {
                     zipUrl = dl;
@@ -139,22 +158,37 @@ public sealed class AutoUpdateService
             return new UpdateApplyResult(false, "No downloadable update package found.", false);
         }
 
+        // Security requirement: checksum manifest MUST be present over verified GitHub HTTPS
+        if (!InputSanitizer.TryValidateTrustedGitHubHttpsUrl(check.ChecksumUrl, out _))
+        {
+            return new UpdateApplyResult(false, "Security check failed: release is missing a verified HTTPS SHA-256 checksum manifest.", false);
+        }
+
+        string runDir = Path.Combine(AppPaths.UpdateDir, "run-" + Guid.NewGuid().ToString("N")[..12]);
         try
         {
             AppPaths.EnsureDirectories();
+            CleanupOldStagingRuns();
+            Directory.CreateDirectory(runDir);
 
-            // Prefer zip + pre-swap healthcheck + full backup & automatic rollback
-            if (!string.IsNullOrWhiteSpace(check.DownloadUrl))
+            progress?.Report("Downloading SHA-256 checksum manifest...");
+            string manifestContent;
+            using (var shaResp = await SendVerifiedHttpsGetAsync(check.ChecksumUrl!, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false))
             {
-                string stagingDir = Path.Combine(AppPaths.UpdateDir, "staging");
-                string zipName = Path.GetFileName(new Uri(check.DownloadUrl).LocalPath);
-                string zipPath = Path.Combine(AppPaths.UpdateDir, zipName);
+                shaResp.EnsureSuccessStatusCode();
+                manifestContent = await shaResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            }
 
-                if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, recursive: true);
+            // Prefer ZIP + mandatory SHA-256 + Zip-Slip protection + pre-swap healthcheck + atomic rollback
+            if (InputSanitizer.TryValidateTrustedGitHubHttpsUrl(check.DownloadUrl, out var zipUri))
+            {
+                string stagingDir = Path.Combine(runDir, "staging");
+                string zipName = InputSanitizer.SanitizeFileName(Path.GetFileName(zipUri!.LocalPath), "update.zip");
+                string zipPath = Path.Combine(runDir, zipName);
                 Directory.CreateDirectory(stagingDir);
 
-                progress?.Report($"Downloading {AppPaths.AppDisplayName} v{check.LatestVersion}...");
-                using (var resp = await Http.GetAsync(check.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
+                progress?.Report($"Downloading {AppPaths.AppDisplayName} v{check.LatestVersion} over HTTPS...");
+                using (var resp = await SendVerifiedHttpsGetAsync(check.DownloadUrl!, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
                 {
                     resp.EnsureSuccessStatusCode();
                     await using var src = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -162,34 +196,36 @@ public sealed class AutoUpdateService
                     await src.CopyToAsync(dst, ct).ConfigureAwait(false);
                 }
 
-                if (!string.IsNullOrWhiteSpace(check.ChecksumUrl))
+                progress?.Report("Verifying mandatory SHA-256 checksum...");
+                var actualSha = ComputeSha256Hex(zipPath);
+                if (!VerifyChecksumManifest(manifestContent, zipName, actualSha))
                 {
-                    progress?.Report("Verifying SHA-256 checksum...");
-                    var expectedContent = await Http.GetStringAsync(check.ChecksumUrl, ct).ConfigureAwait(false);
-                    var actualSha = ComputeSha256Hex(zipPath);
-                    if (!VerifyChecksumManifest(expectedContent, zipName, actualSha))
-                    {
-                        File.Delete(zipPath);
-                        return new UpdateApplyResult(false, "SHA-256 verification failed! Update aborted safely.", false);
-                    }
+                    SafeDeleteDirectory(runDir);
+                    return new UpdateApplyResult(false, "SHA-256 checksum verification failed! Update aborted safely.", false);
                 }
 
-                progress?.Report("Extracting and validating update package...");
-                ZipFile.ExtractToDirectory(zipPath, stagingDir, overwriteFiles: true);
+                progress?.Report("Extracting package with path-traversal protection...");
+                ExtractZipSafely(zipPath, stagingDir);
 
                 string stagedExe = FindStagedExecutable(stagingDir)
                     ?? throw new InvalidDataException("Update package does not contain TatchiPenRingu.exe.");
 
+                if (!HasValidPeHeader(stagedExe))
+                {
+                    SafeDeleteDirectory(runDir);
+                    return new UpdateApplyResult(false, "Downloaded binary failed PE header validation; aborted safely.", false);
+                }
+
                 progress?.Report("Running pre-swap healthcheck...");
                 if (!await RunHealthcheckAsync(stagedExe, ct).ConfigureAwait(false))
                 {
-                    Directory.Delete(stagingDir, recursive: true);
+                    SafeDeleteDirectory(runDir);
                     return new UpdateApplyResult(false, "Staged update failed healthcheck; current installation was not modified.", false);
                 }
 
                 string installDir = Path.GetDirectoryName(Environment.ProcessPath) ?? AppPaths.InstallDir;
                 string backupDir = Path.Combine(AppPaths.UpdateDir, "backup", $"{AppPaths.CurrentVersion}-{DateTime.Now:yyyyMMdd-HHmmss}");
-                string scriptPath = Path.Combine(AppPaths.UpdateDir, "apply_update.ps1");
+                string scriptPath = Path.Combine(runDir, "apply_update.ps1");
 
                 WriteAtomicSwapWithRollbackScript(
                     scriptPath,
@@ -206,15 +242,21 @@ public sealed class AutoUpdateService
                     CreateNoWindow = true
                 });
 
-                AppLogger.Info($"Launched safe update helper script for v{check.LatestVersion}");
+                AppLogger.Info($"Launched verified update helper script for v{check.LatestVersion}");
                 return new UpdateApplyResult(true, $"Updating to v{check.LatestVersion}. {AppPaths.AppDisplayName} will restart momentarily...", true);
             }
 
-            // Fallback: launch packaged Inno Setup installer silently
-            string installerName = Path.GetFileName(new Uri(check.InstallerUrl!).LocalPath);
-            string installerPath = Path.Combine(AppPaths.UpdateDir, installerName);
-            progress?.Report($"Downloading installer {installerName}...");
-            using (var resp = await Http.GetAsync(check.InstallerUrl!, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
+            // Fallback: verified HTTPS Inno Setup installer + mandatory SHA-256
+            if (!InputSanitizer.TryValidateTrustedGitHubHttpsUrl(check.InstallerUrl, out var setupUri))
+            {
+                SafeDeleteDirectory(runDir);
+                return new UpdateApplyResult(false, "Installer URL failed trusted GitHub HTTPS validation.", false);
+            }
+
+            string installerName = InputSanitizer.SanitizeFileName(Path.GetFileName(setupUri!.LocalPath), "TatchiPenRingu-Setup.exe");
+            string installerPath = Path.Combine(runDir, installerName);
+            progress?.Report($"Downloading installer {installerName} over HTTPS...");
+            using (var resp = await SendVerifiedHttpsGetAsync(check.InstallerUrl!, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
             {
                 resp.EnsureSuccessStatusCode();
                 await using var src = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -222,26 +264,91 @@ public sealed class AutoUpdateService
                 await src.CopyToAsync(dst, ct).ConfigureAwait(false);
             }
 
-            if (!string.IsNullOrWhiteSpace(check.ChecksumUrl))
+            progress?.Report("Verifying mandatory installer SHA-256 checksum...");
+            if (!VerifyChecksumManifest(manifestContent, installerName, ComputeSha256Hex(installerPath)) || !HasValidPeHeader(installerPath))
             {
-                var expectedContent = await Http.GetStringAsync(check.ChecksumUrl, ct).ConfigureAwait(false);
-                if (!VerifyChecksumManifest(expectedContent, installerName, ComputeSha256Hex(installerPath)))
-                {
-                    File.Delete(installerPath);
-                    return new UpdateApplyResult(false, "Installer SHA-256 verification failed! Aborted safely.", false);
-                }
+                SafeDeleteDirectory(runDir);
+                return new UpdateApplyResult(false, "Installer SHA-256 verification failed! Aborted safely.", false);
             }
 
             Process.Start(new ProcessStartInfo(installerPath, "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS")
             {
                 UseShellExecute = true
             });
-            return new UpdateApplyResult(true, $"Running silent installer for v{check.LatestVersion}...", true);
+            return new UpdateApplyResult(true, $"Running verified silent installer for v{check.LatestVersion}...", true);
         }
         catch (Exception ex)
         {
+            SafeDeleteDirectory(runDir);
             AppLogger.Error("Update staging failed", ex);
             return new UpdateApplyResult(false, $"Update failed safely (no changes applied): {ex.Message}", false);
+        }
+    }
+
+    private static async Task<HttpResponseMessage> SendVerifiedHttpsGetAsync(string url, HttpCompletionOption completion, CancellationToken ct)
+    {
+        string currentUrl = url;
+        for (int hop = 0; hop < 6; hop++)
+        {
+            if (!InputSanitizer.TryValidateTrustedGitHubHttpsUrl(currentUrl, out var validatedUri))
+                throw new InvalidOperationException($"Blocked untrusted or non-HTTPS update URL: {currentUrl}");
+
+            var resp = await Http.GetAsync(validatedUri, completion, ct).ConfigureAwait(false);
+            if (resp.StatusCode is HttpStatusCode.MovedPermanently or HttpStatusCode.Found or HttpStatusCode.SeeOther or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect)
+            {
+                var nextLoc = resp.Headers.Location;
+                resp.Dispose();
+                if (nextLoc is null)
+                    throw new InvalidOperationException("Redirect response missing Location header.");
+                var resolved = nextLoc.IsAbsoluteUri ? nextLoc : new Uri(validatedUri!, nextLoc);
+                currentUrl = resolved.AbsoluteUri;
+                continue;
+            }
+
+            return resp;
+        }
+
+        throw new InvalidOperationException("Too many HTTP redirects while fetching update.");
+    }
+
+    /// <summary>
+    /// Zip-Slip protected extraction: ensures every entry resolves strictly inside stagingDir and uses an allowed file extension.
+    /// </summary>
+    public static void ExtractZipSafely(string zipPath, string stagingDir)
+    {
+        string fullRoot = Path.GetFullPath(stagingDir);
+        if (!fullRoot.EndsWith(Path.DirectorySeparatorChar)) fullRoot += Path.DirectorySeparatorChar;
+
+        using var archive = ZipFile.OpenRead(zipPath);
+        foreach (var entry in archive.Entries)
+        {
+            if (string.IsNullOrEmpty(entry.Name)) continue; // directory entry
+
+            string destPath = Path.GetFullPath(Path.Combine(stagingDir, entry.FullName));
+            if (!destPath.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"Blocked unsafe ZIP path traversal entry: {entry.FullName}");
+
+            string ext = Path.GetExtension(destPath);
+            if (!AllowedZipExtensions.Contains(ext))
+                throw new InvalidDataException($"Blocked unexpected file type in update ZIP: {entry.Name}");
+
+            var parent = Path.GetDirectoryName(destPath);
+            if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+            entry.ExtractToFile(destPath, overwrite: true);
+        }
+    }
+
+    public static bool HasValidPeHeader(string exePath)
+    {
+        try
+        {
+            using var fs = File.OpenRead(exePath);
+            if (fs.Length < 64) return false;
+            return fs.ReadByte() == 'M' && fs.ReadByte() == 'Z';
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -254,6 +361,7 @@ public sealed class AutoUpdateService
 
     public static bool VerifyChecksumManifest(string manifestText, string fileName, string actualHexLower)
     {
+        if (string.IsNullOrWhiteSpace(manifestText) || actualHexLower.Length != 64) return false;
         var lines = manifestText.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
         foreach (var rawLine in lines)
         {
@@ -262,7 +370,7 @@ public sealed class AutoUpdateService
             {
                 var hash = parts[0].Trim().ToLowerInvariant();
                 var name = parts[^1].Trim().TrimStart('*');
-                if (name.Equals(fileName, StringComparison.OrdinalIgnoreCase) || lines.Length == 1)
+                if (hash.Length == 64 && (name.Equals(fileName, StringComparison.OrdinalIgnoreCase) || lines.Length == 1))
                 {
                     return string.Equals(hash, actualHexLower, StringComparison.OrdinalIgnoreCase);
                 }
@@ -302,6 +410,10 @@ public sealed class AutoUpdateService
         string backupDir,
         bool relaunchAfterSwap = true)
     {
+        ValidateSafeScriptPath(stagedDir);
+        ValidateSafeScriptPath(installDir);
+        ValidateSafeScriptPath(backupDir);
+
         string relaunchFlag = relaunchAfterSwap ? "$true" : "$false";
         string ps = $$"""
             $ErrorActionPreference = 'Stop'
@@ -368,6 +480,33 @@ public sealed class AutoUpdateService
             """;
 
         File.WriteAllText(scriptPath, ps);
+    }
+
+    private static void ValidateSafeScriptPath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || path.IndexOfAny(['\r', '\n', '\0', '`', '$', ';', '|']) >= 0)
+            throw new InvalidOperationException($"Rejected unsafe path for updater script: {path}");
+    }
+
+    private static void CleanupOldStagingRuns()
+    {
+        try
+        {
+            if (!Directory.Exists(AppPaths.UpdateDir)) return;
+            foreach (var dir in Directory.GetDirectories(AppPaths.UpdateDir, "run-*"))
+            {
+                if ((DateTime.UtcNow - Directory.GetCreationTimeUtc(dir)).TotalHours > 6)
+                {
+                    SafeDeleteDirectory(dir);
+                }
+            }
+        }
+        catch { }
+    }
+
+    private static void SafeDeleteDirectory(string dir)
+    {
+        try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { }
     }
 
     private static string? FindStagedExecutable(string stagingDir)

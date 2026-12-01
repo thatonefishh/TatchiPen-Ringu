@@ -6,8 +6,8 @@ using TatchiPenRingu.Native;
 namespace TatchiPenRingu.Services;
 
 /// <summary>
-/// Opens Google Gemini (focusing an already-open Gemini app/window first, otherwise launching the installed
-/// Windows Gemini app or https://gemini.google.com) or any custom URL / desktop application configured in the Ring Editor.
+/// Opens Google Gemini (focusing an already-open Gemini desktop app/window first, otherwise launching the installed
+/// Windows Gemini app or https://gemini.google.com) or any sanitized custom https:// URL / desktop .exe/.lnk path.
 /// </summary>
 public sealed class AppLauncherService
 {
@@ -20,12 +20,18 @@ public sealed class AppLauncherService
             try
             {
                 string raw = string.IsNullOrWhiteSpace(target) ? DefaultGeminiUrl : target.Trim();
-                bool isGemini = raw.Contains("gemini.google.com", StringComparison.OrdinalIgnoreCase)
-                                || string.Equals(windowMatch, "Gemini", StringComparison.OrdinalIgnoreCase);
+                if (!InputSanitizer.TryValidateLaunchTarget(raw, out string safeTarget, out string validationError))
+                {
+                    AppLogger.Warn($"Blocked unsafe launch target '{raw}': {validationError}");
+                    return false;
+                }
 
-                // 1. If matching app/window is already open (e.g. Google Gemini desktop app or Gemini browser tab), focus it cleanly!
+                bool isGemini = safeTarget.Contains("gemini.google.com", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(windowMatch?.Trim(), "Gemini", StringComparison.OrdinalIgnoreCase);
+
+                // 1. Focus an already-open matching app/window (prefers native Gemini.exe before browser title match)
                 string? procHint = isGemini ? "Gemini" : null;
-                string? titleHint = !string.IsNullOrWhiteSpace(windowMatch) ? windowMatch : (isGemini ? "Gemini" : null);
+                string? titleHint = !string.IsNullOrWhiteSpace(windowMatch) ? windowMatch.Trim() : (isGemini ? "Gemini" : null);
                 if (!string.IsNullOrWhiteSpace(procHint) || !string.IsNullOrWhiteSpace(titleHint))
                 {
                     IntPtr existing = Win32.FindWindowByProcessOrTitle(procHint, titleHint);
@@ -34,7 +40,7 @@ public sealed class AppLauncherService
                         if (Win32.IsIconic(existing))
                             Win32.ShowWindow(existing, Win32.SW_RESTORE);
                         Win32.SetForegroundWindow(existing);
-                        AppLogger.Info($"Focused existing window for '{titleHint ?? procHint}' (hwnd=0x{existing.ToInt64():X})");
+                        AppLogger.Info($"Focused existing window for '{titleHint ?? procHint}'");
                         return true;
                     }
                 }
@@ -48,7 +54,7 @@ public sealed class AppLauncherService
                     if (File.Exists(geminiExe))
                     {
                         Process.Start(new ProcessStartInfo(geminiExe) { UseShellExecute = true });
-                        AppLogger.Info($"Launched installed Gemini app: {geminiExe}");
+                        AppLogger.Info("Launched installed Gemini app.");
                         return true;
                     }
 
@@ -58,14 +64,14 @@ public sealed class AppLauncherService
                     if (File.Exists(geminiLnk))
                     {
                         Process.Start(new ProcessStartInfo(geminiLnk) { UseShellExecute = true });
-                        AppLogger.Info($"Launched Gemini Start Menu shortcut: {geminiLnk}");
+                        AppLogger.Info("Launched Gemini Start Menu shortcut.");
                         return true;
                     }
                 }
 
-                // 3. Fallback: launch URL in default browser or custom executable/file path
-                Process.Start(new ProcessStartInfo(raw) { UseShellExecute = true });
-                AppLogger.Info($"Launched target: {raw}");
+                // 3. Launch validated https/http URL or verified .exe/.lnk path
+                Process.Start(new ProcessStartInfo(safeTarget) { UseShellExecute = true });
+                AppLogger.Info($"Launched validated target: {safeTarget}");
                 return true;
             }
             catch (Exception ex)

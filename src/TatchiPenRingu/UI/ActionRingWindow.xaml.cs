@@ -199,7 +199,7 @@ public partial class ActionRingWindow : Window
         }
         else
         {
-            _ringOpenSpring = new Spring1D(0.60) { Velocity = 2.8 };
+            _ringOpenSpring = new Spring1D(0.64) { Velocity = 3.4 };
             _ringOpacitySpring = new Spring1D(0.0);
             ApplyRingRootTransform();
         }
@@ -216,6 +216,7 @@ public partial class ActionRingWindow : Window
         _subRingHoverTimer.Stop();
         _pendingSubParentIndex = -1;
         TooltipPill.Visibility = Visibility.Collapsed;
+        if (RootBackdrop.IsMouseCaptured) RootBackdrop.ReleaseMouseCapture();
         RootBackdrop.IsHitTestVisible = false;
 
         if (immediate || _settings.ReducedMotion)
@@ -285,29 +286,34 @@ public partial class ActionRingWindow : Window
         double hubSize = RingGeometry.CenterHubSize * scale;
 
         // Refined Logitech Actions Ring frosted dark-glass donut track (crystal-clear center, zero fog/glow)
-        double outerR = ringRadius + bubbleSize * 0.66;
+        double outerR = ringRadius + bubbleSize * 0.67;
         double innerR = ringRadius - bubbleSize * 0.60;
         var donutGeometry = new CombinedGeometry(
             GeometryCombineMode.Exclude,
             new EllipseGeometry(new Point(_centerX, _centerY), outerR, outerR),
             new EllipseGeometry(new Point(_centerX, _centerY), innerR, innerR));
 
+        var donutFill = new LinearGradientBrush(
+            Color.FromArgb(234, 26, 32, 45),
+            Color.FromArgb(230, 15, 19, 28),
+            new Point(0, 0), new Point(0, 1));
+
         var halo = new Path
         {
             Data = donutGeometry,
-            Fill = new SolidColorBrush(Color.FromArgb(222, 18, 22, 30)),
-            Stroke = new SolidColorBrush(Color.FromArgb(46, 255, 255, 255)),
+            Fill = donutFill,
+            Stroke = new SolidColorBrush(Color.FromArgb(62, 255, 255, 255)),
             StrokeThickness = 1.0,
-            Effect = new DropShadowEffect { BlurRadius = 16, ShadowDepth = 3, Opacity = 0.28, Color = Colors.Black }
+            Effect = new DropShadowEffect { BlurRadius = 18, ShadowDepth = 4, Opacity = 0.30, Color = Colors.Black }
         };
         MainRingLayer.Children.Add(halo);
 
-        // Crisp subtle inner hairline accent ring
+        // Crisp subtle inner hairline glass rim
         var innerRim = new Ellipse
         {
             Width = innerR * 2.0,
             Height = innerR * 2.0,
-            Stroke = new SolidColorBrush(Color.FromArgb(28, 255, 255, 255)),
+            Stroke = new SolidColorBrush(Color.FromArgb(34, 255, 255, 255)),
             StrokeThickness = 1.0
         };
         Canvas.SetLeft(innerRim, _centerX - innerR);
@@ -330,8 +336,11 @@ public partial class ActionRingWindow : Window
             Width = hubSize,
             Height = hubSize,
             CornerRadius = new CornerRadius(hubSize / 2.0),
-            Background = new SolidColorBrush(Color.FromArgb(245, 24, 28, 38)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(72, 255, 255, 255)),
+            Background = new LinearGradientBrush(
+                Color.FromArgb(248, 34, 40, 54),
+                Color.FromArgb(248, 22, 26, 36),
+                new Point(0, 0), new Point(0, 1)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(82, 255, 255, 255)),
             BorderThickness = new Thickness(1.2),
             RenderTransformOrigin = new Point(0.5, 0.5),
             RenderTransform = hubTfGroup,
@@ -670,11 +679,11 @@ public partial class ActionRingWindow : Window
         double speed = Math.Clamp(_settings.AnimationSpeed, 0.55, 1.80);
         double dt = Math.Clamp(rawDt, 0.001, 0.033) * speed;
 
-        // 1. Elastic open / close spring
+        // 1. Snappy elastic open / close spring
         if (_isClosingAnimation)
         {
-            _ringOpenSpring.Step(0.72, stiffness: 540, damping: 32, dt);
-            _ringOpacitySpring.Step(0.0, stiffness: 460, damping: 34, dt);
+            _ringOpenSpring.Step(0.74, stiffness: 640, damping: 36, dt);
+            _ringOpacitySpring.Step(0.0, stiffness: 520, damping: 36, dt);
             ApplyRingRootTransform();
 
             if (_ringOpacitySpring.Value <= 0.03)
@@ -686,8 +695,8 @@ public partial class ActionRingWindow : Window
 
         if (!_settings.ReducedMotion)
         {
-            _ringOpenSpring.Step(1.0, stiffness: 480, damping: 25, dt);
-            _ringOpacitySpring.Step(_settings.RingOpacity, stiffness: 380, damping: 30, dt);
+            _ringOpenSpring.Step(1.0, stiffness: 540, damping: 26, dt);
+            _ringOpacitySpring.Step(_settings.RingOpacity, stiffness: 420, damping: 30, dt);
             ApplyRingRootTransform();
         }
 
@@ -696,9 +705,10 @@ public partial class ActionRingWindow : Window
 
         // 2. Center close hub spring
         bool centerHovered = _currentHit.Kind == RingHitTester.HitKind.CenterClose;
-        double targetCenterScale = centerHovered ? 1.13 : 1.0;
+        bool centerPressed = _pointerDownOnOverlay && centerHovered;
+        double targetCenterScale = centerPressed ? 0.94 : (centerHovered ? 1.15 : 1.0);
         var (cPullX, cPullY) = (centerHovered && pullEnabled && _hasPointer)
-            ? RingHitTester.ComputeMagneticPull(_lastPointer.X, _lastPointer.Y, _centerX, _centerY, pullStrength, 4.0 * _activeScale)
+            ? RingHitTester.ComputeMagneticPull(_lastPointer.X, _lastPointer.Y, _centerX, _centerY, pullStrength, 4.2 * _activeScale)
             : (0.0, 0.0);
 
         if (_settings.ReducedMotion)
@@ -709,24 +719,25 @@ public partial class ActionRingWindow : Window
         }
         else
         {
-            _centerScaleSpring.Step(targetCenterScale, stiffness: 480, damping: 27, dt);
-            _centerPullXSpring.Step(cPullX, stiffness: 420, damping: 28, dt);
-            _centerPullYSpring.Step(cPullY, stiffness: 420, damping: 28, dt);
+            _centerScaleSpring.Step(targetCenterScale, stiffness: 540, damping: 27, dt);
+            _centerPullXSpring.Step(cPullX, stiffness: 460, damping: 28, dt);
+            _centerPullYSpring.Step(cPullY, stiffness: 460, damping: 28, dt);
         }
         _centerHubScale.ScaleX = _centerScaleSpring.Value;
         _centerHubScale.ScaleY = _centerScaleSpring.Value;
         _centerHubPull.X = _centerPullXSpring.Value;
         _centerHubPull.Y = _centerPullYSpring.Value;
 
-        // 3. Main bubbles: smooth hover scale + subtle stylus magnetic pull
-        double maxMainPull = 5.5 * _activeScale;
+        // 3. Main bubbles: smooth hover scale + subtle stylus magnetic pull + tactile press dip
+        double maxMainPull = 5.8 * _activeScale;
         for (int i = 0; i < _mainNodes.Count; i++)
         {
             var n = _mainNodes[i];
             bool hovered = _currentHit.Kind == RingHitTester.HitKind.MainBubble && _currentHit.Index == i;
+            bool pressed = _pointerDownOnOverlay && hovered;
             bool subOpenForMe = _openSubParentIndex == i;
 
-            double targetScale = hovered ? 1.18 : (subOpenForMe ? 1.08 : 1.0);
+            double targetScale = pressed ? 1.06 : (hovered ? 1.19 : (subOpenForMe ? 1.08 : 1.0));
             var (tx, ty) = (hovered && pullEnabled && _hasPointer)
                 ? RingHitTester.ComputeMagneticPull(_lastPointer.X, _lastPointer.Y, n.AnchorX, n.AnchorY, pullStrength, maxMainPull)
                 : (0.0, 0.0);
@@ -739,9 +750,9 @@ public partial class ActionRingWindow : Window
             }
             else
             {
-                n.ScaleSpring.Step(targetScale, stiffness: 510, damping: 26, dt);
-                n.PullXSpring.Step(tx, stiffness: 430, damping: 28, dt);
-                n.PullYSpring.Step(ty, stiffness: 430, damping: 28, dt);
+                n.ScaleSpring.Step(targetScale, stiffness: 560, damping: 26, dt);
+                n.PullXSpring.Step(tx, stiffness: 470, damping: 28, dt);
+                n.PullYSpring.Step(ty, stiffness: 470, damping: 28, dt);
             }
 
             n.ScaleTf.ScaleX = n.ScaleSpring.Value;
@@ -751,29 +762,30 @@ public partial class ActionRingWindow : Window
         }
 
         // 4. Active sub-menu fluid fan-out + hover scale & magnetic pull
-        double maxSubPull = 4.2 * _activeScale;
+        double maxSubPull = 4.4 * _activeScale;
         for (int i = 0; i < _subNodes.Count; i++)
         {
             var sn = _subNodes[i];
             bool hovered = _currentHit.Kind == RingHitTester.HitKind.SubBubble && _currentHit.Index == i;
+            bool pressed = _pointerDownOnOverlay && hovered;
 
             if (!_settings.ReducedMotion)
             {
                 sn.AgeSeconds += dt;
                 if (sn.AgeSeconds >= sn.DelaySeconds)
                 {
-                    sn.FanSpring.Step(1.0, stiffness: 480, damping: 26, dt);
-                    double targetScale = hovered ? 1.18 : 1.0;
-                    sn.ScaleSpring.Step(targetScale, stiffness: 520, damping: 27, dt);
-                    sn.Visual.Opacity = Math.Clamp(sn.FanSpring.Value * 1.15, 0.0, 1.0);
+                    sn.FanSpring.Step(1.0, stiffness: 530, damping: 26, dt);
+                    double targetScale = pressed ? 1.05 : (hovered ? 1.19 : 1.0);
+                    sn.ScaleSpring.Step(targetScale, stiffness: 560, damping: 27, dt);
+                    sn.Visual.Opacity = Math.Clamp(sn.FanSpring.Value * 1.18, 0.0, 1.0);
                 }
 
                 var (stx, sty) = (hovered && pullEnabled && _hasPointer)
                     ? RingHitTester.ComputeMagneticPull(_lastPointer.X, _lastPointer.Y, sn.AnchorX, sn.AnchorY, pullStrength, maxSubPull)
                     : (0.0, 0.0);
 
-                sn.PullXSpring.Step(stx, stiffness: 430, damping: 28, dt);
-                sn.PullYSpring.Step(sty, stiffness: 430, damping: 28, dt);
+                sn.PullXSpring.Step(stx, stiffness: 460, damping: 28, dt);
+                sn.PullYSpring.Step(sty, stiffness: 460, damping: 28, dt);
             }
             else
             {
@@ -867,47 +879,67 @@ public partial class ActionRingWindow : Window
         _lastPointer = pt;
         _hasPointer = true;
         var hit = PerformAnchorHitTest(pt);
+        if (hit != _currentHit)
+        {
+            var prev = _currentHit;
+            _currentHit = hit;
+            OnHitChanged(prev, hit);
+        }
+
+        // Capture pointer cleanly until MouseLeftButtonUp so:
+        //  1) Zero pointer-up or stray strokes ever pass through to Xournal++ underneath
+        //  2) Stylus tip is 100% lifted before dispatching Xournal++ shortcuts, Win+V Clipboard, or Compact Keyboard
+        //  3) Both quick 1-tap AND press-drag-release onto sub-menu items work seamlessly!
         _pointerDownOnOverlay = true;
         _pointerDownHit = hit;
-
-        long elapsed = Environment.TickCount64 - _openedAtMs;
-        if (hit.Kind == RingHitTester.HitKind.SubBubble && hit.Index >= 0 && hit.Index < _subNodes.Count)
-        {
-            var sub = _subNodes[hit.Index].Item;
-            TriggerAction(sub.Action, sub.Label);
-        }
-        else if (hit.Kind == RingHitTester.HitKind.MainBubble && hit.Index >= 0 && hit.Index < _mainNodes.Count)
-        {
-            if (elapsed < 80) return;
-            var main = _mainNodes[hit.Index].Item;
-            TriggerAction(main.DirectAction, main.Label);
-        }
-        else if (hit.Kind == RingHitTester.HitKind.CenterClose)
-        {
-            if (elapsed >= 130) HideRing("center_close");
-        }
-        else
-        {
-            if (elapsed >= 130) HideRing("outside_tap");
-        }
+        RootBackdrop.CaptureMouse();
     }
 
     private void RootBackdrop_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
         e.Handled = true;
-        if (!_isOpen || _isClosingAnimation) return;
+        if (RootBackdrop.IsMouseCaptured)
+            RootBackdrop.ReleaseMouseCapture();
 
-        if (_pointerDownOnOverlay)
+        if (!_isOpen || _isClosingAnimation)
         {
             _pointerDownOnOverlay = false;
-            var pt = e.GetPosition(RingCanvas);
-            var upHit = PerformAnchorHitTest(pt);
-            if (upHit != _pointerDownHit && upHit.Kind == RingHitTester.HitKind.SubBubble && upHit.Index >= 0 && upHit.Index < _subNodes.Count)
-            {
-                var sub = _subNodes[upHit.Index].Item;
-                TriggerAction(sub.Action, sub.Label);
-            }
+            return;
         }
+
+        _pointerDownOnOverlay = false;
+        var pt = e.GetPosition(RingCanvas);
+        _lastPointer = pt;
+        var upHit = PerformAnchorHitTest(pt);
+        long elapsed = Environment.TickCount64 - _openedAtMs;
+
+        // If user dragged onto a sub-menu bubble, select it; otherwise fall back cleanly to tapped bubble
+        var finalHit = upHit.Kind != RingHitTester.HitKind.None ? upHit : _pointerDownHit;
+
+        if (finalHit.Kind == RingHitTester.HitKind.SubBubble && finalHit.Index >= 0 && finalHit.Index < _subNodes.Count)
+        {
+            var sub = _subNodes[finalHit.Index].Item;
+            TriggerAction(sub.Action, sub.Label);
+        }
+        else if (finalHit.Kind == RingHitTester.HitKind.MainBubble && finalHit.Index >= 0 && finalHit.Index < _mainNodes.Count)
+        {
+            if (elapsed < 60) return;
+            var main = _mainNodes[finalHit.Index].Item;
+            TriggerAction(main.DirectAction, main.Label);
+        }
+        else if (finalHit.Kind == RingHitTester.HitKind.CenterClose)
+        {
+            if (elapsed >= 110) HideRing("center_close");
+        }
+        else
+        {
+            if (elapsed >= 110) HideRing("outside_tap");
+        }
+    }
+
+    private void RootBackdrop_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        _pointerDownOnOverlay = false;
     }
 
     private void RootBackdrop_MouseRightButtonDown(object sender, MouseButtonEventArgs e)

@@ -43,9 +43,15 @@ public static class Win32
 
     // Raw input & window messages
     public const int WM_INPUT = 0x00FF;
+    public const int WM_HOTKEY = 0x0312;
     public const int WM_MOUSEACTIVATE = 0x0021;
     public const int MA_NOACTIVATE = 3;
     public const int SW_RESTORE = 9;
+
+    public const uint MOD_ALT = 0x0001;
+    public const uint MOD_CONTROL = 0x0002;
+    public const uint MOD_SHIFT = 0x0004;
+    public const uint MOD_NOREPEAT = 0x4000;
 
     // Extended window styles
     public const int GWL_EXSTYLE = -20;
@@ -108,10 +114,15 @@ public static class Win32
     // Raw Input HID Digitizer Usages (Verified on HP Rechargeable MPP 2.0 Tilt Pen / ELAN2514)
     public const uint RID_INPUT = 0x10000003;
     public const uint RIDI_PREPARSEDDATA = 0x20000005;
+    public const uint RIDI_DEVICEINFO = 0x2000000B;
     public const uint RIDEV_INPUTSINK = 0x00000100;
     public const uint RIM_TYPEHID = 2;
+    public const ushort HID_USAGE_PAGE_GENERIC = 0x01;
+    public const ushort HID_USAGE_GENERIC_X = 0x30;
+    public const ushort HID_USAGE_GENERIC_Y = 0x31;
     public const ushort HID_USAGE_PAGE_DIGITIZER = 0x0D;
     public const ushort HID_USAGE_DIGITIZER_PEN = 0x02;
+    public const ushort HID_USAGE_DIGITIZER_TOUCH_SCREEN = 0x04;
     public const ushort HID_USAGE_IN_RANGE = 0x32;
     public const ushort HID_USAGE_INVERT = 0x3C;
     public const ushort HID_USAGE_TIP_SWITCH = 0x42;
@@ -273,6 +284,82 @@ public static class Win32
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    public struct RID_DEVICE_INFO_HID
+    {
+        public uint dwVendorId;
+        public uint dwProductId;
+        public uint dwVersionNumber;
+        public ushort usUsagePage;
+        public ushort usUsage;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 32)]
+    public struct RID_DEVICE_INFO
+    {
+        [FieldOffset(0)] public uint cbSize;
+        [FieldOffset(4)] public uint dwType;
+        [FieldOffset(8)] public RID_DEVICE_INFO_HID hid;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct HIDP_CAPS
+    {
+        public ushort Usage;
+        public ushort UsagePage;
+        public ushort InputReportByteLength;
+        public ushort OutputReportByteLength;
+        public ushort FeatureReportByteLength;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 17)]
+        public ushort[] Reserved;
+        public ushort NumberLinkCollectionNodes;
+        public ushort NumberInputButtonCaps;
+        public ushort NumberInputValueCaps;
+        public ushort NumberInputDataIndices;
+        public ushort NumberOutputButtonCaps;
+        public ushort NumberOutputValueCaps;
+        public ushort NumberOutputDataIndices;
+        public ushort NumberFeatureButtonCaps;
+        public ushort NumberFeatureValueCaps;
+        public ushort NumberFeatureDataIndices;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct HIDP_VALUE_CAPS
+    {
+        public ushort UsagePage;
+        public byte ReportID;
+        [MarshalAs(UnmanagedType.U1)] public bool IsAlias;
+        public ushort BitField;
+        public ushort LinkCollection;
+        public ushort LinkUsage;
+        public ushort LinkUsagePage;
+        [MarshalAs(UnmanagedType.U1)] public bool IsRange;
+        [MarshalAs(UnmanagedType.U1)] public bool IsStringRange;
+        [MarshalAs(UnmanagedType.U1)] public bool IsDesignatorRange;
+        [MarshalAs(UnmanagedType.U1)] public bool IsAbsolute;
+        [MarshalAs(UnmanagedType.U1)] public bool HasNull;
+        public byte Reserved;
+        public ushort BitSize;
+        public ushort ReportCount;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 5)]
+        public ushort[] Reserved2;
+        public uint UnitsExp;
+        public uint Units;
+        public int LogicalMin;
+        public int LogicalMax;
+        public int PhysicalMin;
+        public int PhysicalMax;
+        public ushort UsageMin;
+        public ushort UsageMax;
+        public ushort StringMin;
+        public ushort StringMax;
+        public ushort DesignatorMin;
+        public ushort DesignatorMax;
+        public ushort DataIndexMin;
+        public ushort DataIndexMax;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     public struct MONITORINFO
     {
         public uint cbSize;
@@ -395,6 +482,33 @@ public static class Win32
     [DllImport("user32.dll")]
     public static extern bool GetPointerPenInfo(uint pointerId, out POINTER_PEN_INFO penInfo);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+    [DllImport("hid.dll")]
+    public static extern int HidP_GetCaps(IntPtr preparsedData, out HIDP_CAPS capabilities);
+
+    [DllImport("hid.dll")]
+    public static extern int HidP_GetValueCaps(
+        int reportType,
+        [Out] HIDP_VALUE_CAPS[] valueCaps,
+        ref ushort valueCapsLength,
+        IntPtr preparsedData);
+
+    [DllImport("hid.dll")]
+    public static extern int HidP_GetUsageValue(
+        int reportType,
+        ushort usagePage,
+        ushort linkCollection,
+        ushort usage,
+        out uint usageValue,
+        IntPtr preparsedData,
+        byte[] report,
+        uint reportLength);
+
     [DllImport("hid.dll")]
     public static extern int HidP_GetUsages(
         int reportType,
@@ -448,40 +562,87 @@ public static class Win32
 
     public static IntPtr FindWindowByProcessOrTitle(string? processName, string? titleContains)
     {
-        IntPtr found = IntPtr.Zero;
+        IntPtr byProc = IntPtr.Zero;
+        IntPtr byTitle = IntPtr.Zero;
+
         EnumWindows((h, _) =>
         {
             if (!IsWindowVisible(h)) return true;
 
-            if (!string.IsNullOrWhiteSpace(processName))
+            var pName = GetProcessNameForWindow(h);
+            if (pName is not null && pName.Equals("TatchiPenRingu", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            var sb = new StringBuilder(256);
+            GetWindowText(h, sb, sb.Capacity);
+            if (sb.Length == 0) return true;
+            string title = sb.ToString();
+
+            // Pass 1 priority: exact process match (e.g. native Google Gemini desktop app)
+            if (byProc == IntPtr.Zero && !string.IsNullOrWhiteSpace(processName) &&
+                pName is not null && pName.Equals(processName, StringComparison.OrdinalIgnoreCase))
             {
-                var pName = GetProcessNameForWindow(h);
-                if (pName is not null && pName.Equals(processName, StringComparison.OrdinalIgnoreCase))
-                {
-                    var sb = new StringBuilder(256);
-                    GetWindowText(h, sb, sb.Capacity);
-                    if (sb.Length > 0)
-                    {
-                        found = h;
-                        return false;
-                    }
-                }
+                byProc = h;
+                return false;
             }
 
-            if (!string.IsNullOrWhiteSpace(titleContains))
+            // Pass 2 fallback: matching window title (excluding terminals/IDEs that may mention the keyword)
+            if (byTitle == IntPtr.Zero && !string.IsNullOrWhiteSpace(titleContains) &&
+                title.Contains(titleContains, StringComparison.OrdinalIgnoreCase))
             {
-                var sb = new StringBuilder(256);
-                GetWindowText(h, sb, sb.Capacity);
-                if (sb.ToString().Contains(titleContains, StringComparison.OrdinalIgnoreCase))
+                bool isDevTool = pName is not null && (
+                    pName.Equals("WindowsTerminal", StringComparison.OrdinalIgnoreCase) ||
+                    pName.Equals("powershell", StringComparison.OrdinalIgnoreCase) ||
+                    pName.Equals("pwsh", StringComparison.OrdinalIgnoreCase) ||
+                    pName.Equals("cmd", StringComparison.OrdinalIgnoreCase));
+                if (!isDevTool)
                 {
-                    found = h;
-                    return false;
+                    byTitle = h;
                 }
             }
 
             return true;
         }, IntPtr.Zero);
-        return found;
+
+        return byProc != IntPtr.Zero ? byProc : byTitle;
+    }
+
+    /// <summary>
+    /// Maps normalized HID digitizer coordinates [0..1] to physical screen coordinates,
+    /// accounting for Windows tablet rotation (0=Landscape, 90=CW Portrait, 180=Inverted, 270=CCW Portrait).
+    /// </summary>
+    public static (int ScreenX, int ScreenY) MapNormalizedDigitizerToScreen(
+        double nx, double ny,
+        int boundsLeft, int boundsTop, int boundsWidth, int boundsHeight,
+        int orientationDegrees)
+    {
+        nx = Math.Clamp(nx, 0.0, 1.0);
+        ny = Math.Clamp(ny, 0.0, 1.0);
+
+        double rx, ry;
+        switch (orientationDegrees)
+        {
+            case 90:
+                rx = 1.0 - ny;
+                ry = nx;
+                break;
+            case 180:
+                rx = 1.0 - nx;
+                ry = 1.0 - ny;
+                break;
+            case 270:
+                rx = ny;
+                ry = 1.0 - nx;
+                break;
+            default:
+                rx = nx;
+                ry = ny;
+                break;
+        }
+
+        int sx = boundsLeft + (int)Math.Round(rx * Math.Max(1, boundsWidth - 1));
+        int sy = boundsTop + (int)Math.Round(ry * Math.Max(1, boundsHeight - 1));
+        return (sx, sy);
     }
 
     public static (RECT WorkArea, double ScaleX, double ScaleY) GetMonitorMetricsAt(int screenX, int screenY)

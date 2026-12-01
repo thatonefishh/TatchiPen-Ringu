@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO;
 using System.Text.Json;
 using TatchiPenRingu.Core;
@@ -45,6 +46,12 @@ public sealed class XournalBridgeService
 
     public async Task<bool> ExecuteCommandAsync(IntPtr targetHwnd, string cmd, string arg1 = "", string arg2 = "")
     {
+        if (!InputSanitizer.TryValidateXournalCommand(cmd, arg1, arg2, out var err))
+        {
+            AppLogger.Warn($"Blocked invalid Xournal++ command: {err}");
+            return false;
+        }
+
         await _dispatchLock.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -58,11 +65,15 @@ public sealed class XournalBridgeService
             bool acked = await SendBridgeCommandCoreAsync(nonce, cmd, arg1, arg2).ConfigureAwait(false);
             if (acked)
             {
-                TotalActionsExecuted++;
+                if (cmd is not ("sync" or "restore_viewport"))
+                    TotalActionsExecuted++;
                 return true;
             }
 
-            AppLogger.Warn($"TatchiPenRinguBridge did not ack '{cmd}' in time; using built-in Xournal++ shortcut fallback.");
+            if (cmd is "sync" or "restore_viewport")
+                return false;
+
+            AppLogger.Warn($"TatchiPenRinguBridge did not ack '{cmd}' after retry; using built-in Xournal++ shortcut fallback.");
             bool fallbackOk = ExecuteShortcutFallback(cmd);
             if (fallbackOk) TotalActionsExecuted++;
             return fallbackOk;
@@ -73,8 +84,27 @@ public sealed class XournalBridgeService
         }
     }
 
+    public async Task<XournalState?> SyncStateAsync(IntPtr targetHwnd)
+    {
+        bool ok = await ExecuteCommandAsync(targetHwnd, "sync").ConfigureAwait(false);
+        return ok ? LastState : null;
+    }
+
+    public Task<bool> RestoreLockedViewportAsync(IntPtr targetHwnd, double lockedZoom, int lockedPage)
+    {
+        string zStr = lockedZoom.ToString("0.####", CultureInfo.InvariantCulture);
+        string pStr = lockedPage.ToString(CultureInfo.InvariantCulture);
+        return ExecuteCommandAsync(targetHwnd, "restore_viewport", zStr, pStr);
+    }
+
     public async Task<bool> ExecuteCustomShortcutAsync(IntPtr targetHwnd, string shortcutText)
     {
+        if (!KeyboardSender.TryParseShortcut(shortcutText, out var parsed) || (parsed.Win && parsed.Key == 'R'))
+        {
+            AppLogger.Warn($"Blocked invalid or unsafe custom shortcut: '{shortcutText}'");
+            return false;
+        }
+
         await _dispatchLock.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -83,7 +113,7 @@ public sealed class XournalBridgeService
                 if (Win32.GetForegroundWindow() != targetHwnd)
                 {
                     Win32.SetForegroundWindow(targetHwnd);
-                    await Task.Delay(30).ConfigureAwait(false);
+                    await Task.Delay(35).ConfigureAwait(false);
                 }
             }
 
@@ -104,12 +134,14 @@ public sealed class XournalBridgeService
 
         if (IsTargetWindowValid(targetHwnd))
         {
+            if (Win32.IsIconic(targetHwnd))
+                Win32.ShowWindow(targetHwnd, Win32.SW_RESTORE);
             Win32.SetForegroundWindow(targetHwnd);
-            for (int i = 0; i < 8; i++)
+            for (int i = 0; i < 10; i++)
             {
                 if (Win32.IsXournalWindow(Win32.GetForegroundWindow()))
                     return true;
-                Thread.Sleep(10);
+                Thread.Sleep(12);
             }
         }
 
@@ -125,28 +157,33 @@ public sealed class XournalBridgeService
             await File.WriteAllTextAsync(AppPaths.BridgeCmdTmpFile, line).ConfigureAwait(false);
             File.Move(AppPaths.BridgeCmdTmpFile, AppPaths.BridgeCmdFile, overwrite: true);
 
-            if (!Win32.IsXournalWindow(Win32.GetForegroundWindow()))
-                return false;
-
-            KeyboardSender.SendKeyChord(Win32.VK_F9, ctrl: true, alt: true, shift: true);
-
-            var deadline = Environment.TickCount64 + 220;
-            while (Environment.TickCount64 < deadline)
+            // Attempt 1 + 1 clean retry if Xournal++ was busy painting or settling from pointer-up
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                await Task.Delay(12).ConfigureAwait(false);
-                var parsed = TryReadAck();
-                if (parsed is null) continue;
+                if (!Win32.IsXournalWindow(Win32.GetForegroundWindow()))
+                    return false;
 
-                if (string.Equals(parsed.Nonce, nonce, StringComparison.Ordinal))
+                KeyboardSender.SendKeyChord(Win32.VK_F9, ctrl: true, alt: true, shift: true);
+
+                int waitMs = attempt == 0 ? 200 : 280;
+                var deadline = Environment.TickCount64 + waitMs;
+                while (Environment.TickCount64 < deadline)
                 {
-                    parsed.BridgeResponded = true;
-                    LastState = parsed;
-                    StateUpdated?.Invoke(parsed);
-                    if (!parsed.Ok)
+                    await Task.Delay(12).ConfigureAwait(false);
+                    var parsed = TryReadAck();
+                    if (parsed is null) continue;
+
+                    if (string.Equals(parsed.Nonce, nonce, StringComparison.Ordinal))
                     {
-                        AppLogger.Warn($"Bridge reported error for '{cmd}': {parsed.Error}");
+                        parsed.BridgeResponded = true;
+                        LastState = parsed;
+                        StateUpdated?.Invoke(parsed);
+                        if (!parsed.Ok)
+                        {
+                            AppLogger.Warn($"Bridge reported error for '{cmd}': {parsed.Error}");
+                        }
+                        return parsed.Ok;
                     }
-                    return parsed.Ok;
                 }
             }
 
@@ -181,6 +218,12 @@ public sealed class XournalBridgeService
         if (!Win32.IsXournalWindow(Win32.GetForegroundWindow()))
             return false;
 
+        if (cmd.StartsWith("draw_", StringComparison.Ordinal))
+        {
+            KeyboardSender.SendKeyChord((ushort)'P', ctrl: true, shift: true);
+            Thread.Sleep(25);
+        }
+
         return cmd switch
         {
             "pen" or "pen_color" or "pen_size" => KeyboardSender.SendKeyChord((ushort)'P', ctrl: true, shift: true),
@@ -206,6 +249,8 @@ public sealed class XournalBridgeService
             "page_new_after" => KeyboardSender.SendKeyChord((ushort)'D', ctrl: true),
             "page_delete" => KeyboardSender.SendKeyChord(Win32.VK_DELETE, ctrl: true, shift: true),
             "toggle_sidebar" => KeyboardSender.SendKeyChord(Win32.VK_F12),
+            "zoom_in" => KeyboardSender.SendKeyChord(0xBB, ctrl: true),
+            "zoom_out" => KeyboardSender.SendKeyChord(0xBD, ctrl: true),
             _ => false
         };
     }

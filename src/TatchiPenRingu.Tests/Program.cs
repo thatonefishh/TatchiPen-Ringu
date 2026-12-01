@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -21,9 +22,16 @@ internal static class Program
     [STAThread]
     private static int Main()
     {
-        Console.WriteLine("=== TatchiPen Ringu v1.1.0 Comprehensive Automated Test Suite ===");
+        Console.WriteLine("=== TatchiPen Ringu v1.2.0 Comprehensive Automated Test Suite ===");
 
-        // New v1.1.0 HID Raw Input First-Button & Configurable Stylus Trigger Tests
+        // New v1.2.0 Security, Hover Pen-Tip Coordinates & Hardening Tests
+        Run("HID Pen Coords: Exact normalized digitizer-to-screen rotation mapping (0/90/180/270 deg)", TestHidDigitizerRotationMapping);
+        Run("Security: InputSanitizer validates URLs/apps/Xournal commands & blocks injection/interpreters", TestSecuritySanitizationAndHardening);
+        Run("Security: AutoUpdateService pins HTTPS GitHub hosts & blocks Zip-Slip traversal", TestAutoUpdaterSecurityAndZipSlip);
+        Run("Security: InputHookService runs ZERO always-on keyboard hook when ring is closed", TestNoAlwaysOnKeyboardHook);
+        Run("TouchKeyboard: Compact floating preferences write cleanly", TestTouchKeyboardPreferences);
+
+        // HID Raw Input First-Button & Configurable Stylus Trigger Tests
         Run("HID Trigger: First Barrel HoverShortPress opens ring cleanly in Xournal++", TestHidHoverShortPressOpensRing);
         Run("HID Trigger: Tip contact during First Barrel press cancels hover trigger (preserves right-click/writing)", TestHidTipContactCancelsHoverTrigger);
         Run("HID Trigger: Back/Eraser button stays untouched when First Barrel is configured", TestHidBackButtonUntouchedByFirstButton);
@@ -555,35 +563,141 @@ internal static class Program
 
         string sampleJson = """
             {
-              "tag_name": "v1.2.0",
+              "tag_name": "v1.3.0",
               "body": "Improvements",
-              "html_url": "https://github.com/thatonefishh/TatchiPen-Ringu/releases/tag/v1.2.0",
+              "html_url": "https://github.com/thatonefishh/TatchiPen-Ringu/releases/tag/v1.3.0",
               "assets": [
-                { "name": "TatchiPenRingu-v1.2.0-win-x64.zip", "browser_download_url": "https://example.com/TatchiPenRingu-v1.2.0-win-x64.zip" },
-                { "name": "TatchiPenRingu-Setup-v1.2.0.exe", "browser_download_url": "https://example.com/TatchiPenRingu-Setup-v1.2.0.exe" },
-                { "name": "checksums.sha256", "browser_download_url": "https://example.com/checksums.sha256" }
+                { "name": "TatchiPenRingu-v1.3.0-win-x64.zip", "browser_download_url": "https://github.com/thatonefishh/TatchiPen-Ringu/releases/download/v1.3.0/TatchiPenRingu-v1.3.0-win-x64.zip" },
+                { "name": "TatchiPenRingu-Setup-v1.3.0.exe", "browser_download_url": "https://github.com/thatonefishh/TatchiPen-Ringu/releases/download/v1.3.0/TatchiPenRingu-Setup-v1.3.0.exe" },
+                { "name": "checksums.sha256", "browser_download_url": "https://github.com/thatonefishh/TatchiPen-Ringu/releases/download/v1.3.0/checksums.sha256" }
               ]
             }
             """;
 
-        var parsed = AutoUpdateService.ParseGitHubReleaseJson(sampleJson, "1.1.0");
-        Assert(parsed.Success && parsed.UpdateAvailable, "Should detect v1.2.0 update");
+        var parsed = AutoUpdateService.ParseGitHubReleaseJson(sampleJson, "1.2.0");
+        Assert(parsed.Success && parsed.UpdateAvailable, "Should detect v1.3.0 update");
         Assert(parsed.DownloadUrl!.EndsWith(".zip"), "Should detect zip asset");
-        Assert(parsed.InstallerUrl!.EndsWith("Setup-v1.2.0.exe"), "Should detect Setup.exe asset");
+        Assert(parsed.InstallerUrl!.EndsWith("Setup-v1.3.0.exe"), "Should detect Setup.exe asset");
+        Assert(parsed.ChecksumUrl!.EndsWith("checksums.sha256"), "Should detect checksum asset");
 
         var tmpFile = Path.GetTempFileName();
         try
         {
             File.WriteAllText(tmpFile, "tatchipen-ringu-payload");
             var sha = AutoUpdateService.ComputeSha256Hex(tmpFile);
-            string manifest = $"{sha}  TatchiPenRingu-v1.2.0-win-x64.zip\n";
-            Assert(AutoUpdateService.VerifyChecksumManifest(manifest, "TatchiPenRingu-v1.2.0-win-x64.zip", sha), "Valid SHA-256 passes");
-            Assert(!AutoUpdateService.VerifyChecksumManifest(manifest, "TatchiPenRingu-v1.2.0-win-x64.zip", new string('0', 64)), "Tampered SHA-256 fails");
+            string manifest = $"{sha}  TatchiPenRingu-v1.3.0-win-x64.zip\n";
+            Assert(AutoUpdateService.VerifyChecksumManifest(manifest, "TatchiPenRingu-v1.3.0-win-x64.zip", sha), "Valid SHA-256 passes");
+            Assert(!AutoUpdateService.VerifyChecksumManifest(manifest, "TatchiPenRingu-v1.3.0-win-x64.zip", new string('0', 64)), "Tampered SHA-256 fails");
         }
         finally
         {
             File.Delete(tmpFile);
         }
+    }
+
+    private static void TestHidDigitizerRotationMapping()
+    {
+        // Verify Win32 RID_DEVICE_INFO matches exact 32-byte native union size (prevents ERROR_INSUFFICIENT_BUFFER)
+        int ridSize = System.Runtime.InteropServices.Marshal.SizeOf<Win32.RID_DEVICE_INFO>();
+        Assert(ridSize == 32, $"RID_DEVICE_INFO must be exactly 32 bytes, got {ridSize}");
+
+        // Landscape 0 deg (1920x1200)
+        var (x0, y0) = Win32.MapNormalizedDigitizerToScreen(0.5, 0.25, 0, 0, 1920, 1200, 0);
+        Assert(Math.Abs(x0 - 960) <= 1 && Math.Abs(y0 - 300) <= 1, $"0 deg mismatch: ({x0},{y0})");
+
+        // Portrait 90 deg CW (1200x1920): rx = 1 - ny, ry = nx
+        var (x90, y90) = Win32.MapNormalizedDigitizerToScreen(0.2, 0.8, 0, 0, 1200, 1920, 90);
+        Assert(Math.Abs(x90 - 240) <= 1 && Math.Abs(y90 - 384) <= 1, $"90 deg mismatch: ({x90},{y90})");
+
+        // Inverted 180 deg (1920x1200)
+        var (x180, y180) = Win32.MapNormalizedDigitizerToScreen(0.25, 0.25, 0, 0, 1920, 1200, 180);
+        Assert(Math.Abs(x180 - 1440) <= 1 && Math.Abs(y180 - 900) <= 1, $"180 deg mismatch: ({x180},{y180})");
+
+        // Portrait 270 deg CW / 90 deg CCW (1200x1920): rx = ny, ry = 1 - nx
+        var (x270, y270) = Win32.MapNormalizedDigitizerToScreen(0.25, 0.5, 0, 0, 1200, 1920, 270);
+        Assert(Math.Abs(x270 - 600) <= 1 && Math.Abs(y270 - 1440) <= 1, $"270 deg mismatch: ({x270},{y270})");
+    }
+
+    private static void TestSecuritySanitizationAndHardening()
+    {
+        Assert(InputSanitizer.TryValidateLaunchTarget("https://gemini.google.com", out _, out _), "Valid https Gemini URL passes");
+        Assert(!InputSanitizer.TryValidateLaunchTarget("javascript:alert(1)", out _, out _), "javascript: must be blocked");
+        Assert(!InputSanitizer.TryValidateLaunchTarget("file:///C:/Windows/win.ini", out _, out _), "file:// must be blocked");
+        Assert(!InputSanitizer.TryValidateLaunchTarget("ms-msdt:/id PCWDiagnostic", out _, out _), "ms-msdt: must be blocked");
+        Assert(!InputSanitizer.TryValidateLaunchTarget(@"C:\Windows\System32\cmd.exe", out _, out _), "cmd.exe must be blocked");
+        Assert(!InputSanitizer.TryValidateLaunchTarget(@"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", out _, out _), "powershell.exe must be blocked");
+        Assert(!InputSanitizer.TryValidateLaunchTarget(@"C:\app.exe && calc.exe", out _, out _), "Shell metacharacters must be blocked");
+
+        Assert(InputSanitizer.TryValidateXournalCommand("pen_color", "0xff0000", "", out _), "Valid Xournal command passes");
+        Assert(!InputSanitizer.TryValidateXournalCommand("pen|evil", "", "", out _), "Pipe injection in cmd blocked");
+        Assert(!InputSanitizer.TryValidateXournalCommand("pen_color", "0xff0000|undo", "", out _), "Pipe injection in arg blocked");
+        Assert(!InputSanitizer.TryValidateXournalCommand("unknown_cmd", "", "", out _), "Unknown Xournal command blocked");
+
+        Assert(InputSanitizer.IsSafeDeviceInstanceId(@"HID\ELAN2514&COL01\5&1EDEBB3&0&0000"), "Valid touchscreen ID passes");
+        Assert(!InputSanitizer.IsSafeDeviceInstanceId(@"HID\ELAN2514&COL04\5&1EDEBB3&0&0003"), "Stylus COL04 ID must be rejected");
+        Assert(!InputSanitizer.IsSafeDeviceInstanceId(@"HID\X & calc.exe"), "Injected device ID must be rejected");
+
+        var unsafeLayout = DefaultRingLayout.CreateDefaultItems();
+        unsafeLayout[0].DirectAction = new RingAction { Kind = RingActionKind.OpenUrlOrApp, UrlOrApp = "javascript:void(0)" };
+        Assert(!RingLayoutStore.ValidateLayout(unsafeLayout, out _), "Layout validation must reject unsafe action");
+    }
+
+    private static void TestAutoUpdaterSecurityAndZipSlip()
+    {
+        Assert(InputSanitizer.TryValidateTrustedGitHubHttpsUrl("https://github.com/thatonefishh/TatchiPen-Ringu/releases/download/v1.2.0/checksums.sha256", out _), "Trusted GitHub HTTPS passes");
+        Assert(!InputSanitizer.TryValidateTrustedGitHubHttpsUrl("http://github.com/thatonefishh/TatchiPen-Ringu/releases/download/v1.2.0/checksums.sha256", out _), "Plain HTTP must be blocked");
+        Assert(!InputSanitizer.TryValidateTrustedGitHubHttpsUrl("https://evil.example.com/TatchiPenRingu-v1.2.0-win-x64.zip", out _), "Untrusted host must be blocked");
+
+        // Untrusted asset URLs in release JSON must be ignored
+        string spoofedJson = """
+            {
+              "tag_name": "v9.9.9",
+              "html_url": "https://evil.example.com/fake",
+              "assets": [
+                { "name": "TatchiPenRingu-v9.9.9-win-x64.zip", "browser_download_url": "https://evil.example.com/TatchiPenRingu-v9.9.9-win-x64.zip" },
+                { "name": "checksums.sha256", "browser_download_url": "http://github.com/insecure.sha256" }
+              ]
+            }
+            """;
+        var spoofParsed = AutoUpdateService.ParseGitHubReleaseJson(spoofedJson, "1.2.0");
+        Assert(spoofParsed.DownloadUrl is null && spoofParsed.ChecksumUrl is null, "Untrusted/HTTP asset URLs must be stripped");
+
+        // Zip-Slip traversal protection test
+        var root = Path.Combine(Path.GetTempPath(), "TatchiPenZipSlipTest_" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(root);
+        try
+        {
+            string badZip = Path.Combine(root, "evil.zip");
+            using (var za = ZipFile.Open(badZip, ZipArchiveMode.Create))
+            {
+                var entry = za.CreateEntry(@"..\..\escaped.exe");
+                using var sw = new StreamWriter(entry.Open());
+                sw.Write("evil");
+            }
+            bool blocked = false;
+            try { AutoUpdateService.ExtractZipSafely(badZip, Path.Combine(root, "stage")); }
+            catch (InvalidDataException) { blocked = true; }
+            Assert(blocked, "Zip-Slip entry MUST throw InvalidDataException");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private static void TestNoAlwaysOnKeyboardHook()
+    {
+        var settings = new AppSettings();
+        using var hook = new InputHookService(System.Windows.Threading.Dispatcher.CurrentDispatcher, settings);
+        Assert(!hook.IsKeyboardHookActive, "Keyboard hook MUST NOT be installed while ring is closed");
+    }
+
+    private static void TestTouchKeyboardPreferences()
+    {
+        // Idempotent preference check on current user HKCU
+        TouchKeyboardService.EnsureCompactFloatingPreferences();
+        bool secondChanged = TouchKeyboardService.EnsureCompactFloatingPreferences();
+        Assert(!secondChanged, "Second call to EnsureCompactFloatingPreferences should be idempotent");
     }
 
     private static void TestAutoUpdaterLiveRollback()
@@ -629,7 +743,7 @@ internal static class Program
         var kb = new TouchKeyboardService();
         var updater = new AutoUpdateService();
         var hook = new InputHookService(System.Windows.Threading.Dispatcher.CurrentDispatcher, settings);
-        var scrollLock = new ScrollZoomLockService(settings, hook);
+        var scrollLock = new ScrollZoomLockService(settings, hook, bridge);
 
         var snapDir = Environment.GetEnvironmentVariable("TATCHIPEN_RENDER_DIR");
         if (!string.IsNullOrWhiteSpace(snapDir))
@@ -637,8 +751,8 @@ internal static class Program
 
         // 1. Instantiate 5-tab dark MainWindow & verify all tabs render cleanly
         var mainWin = new MainWindow(settings, items, hook, bridge, scrollLock, kb, updater);
-        mainWin.Width = 990;
-        mainWin.Height = 730;
+        mainWin.Width = 1010;
+        mainWin.Height = 745;
         if (!string.IsNullOrWhiteSpace(snapDir))
         {
             mainWin.ShowActivated = false;
@@ -649,7 +763,7 @@ internal static class Program
             {
                 mainWin.SelectTab(t);
                 mainWin.UpdateLayout();
-                RenderFrameworkElementToPng(mainWin, Path.Combine(snapDir, $"main_tab_{t}.png"), 990, 730);
+                RenderFrameworkElementToPng(mainWin, Path.Combine(snapDir, $"main_tab_{t}.png"), 1010, 745);
             }
         }
         else

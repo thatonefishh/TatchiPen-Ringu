@@ -179,6 +179,16 @@ local function clearDrawingTypes()
   end
 end
 
+local function enableDrawingType(actionName)
+  app.changeActionState("select-tool", app.C.Tool_pen)
+  -- Force transition even if GTK action state cached true
+  local okCur, cur = pcall(app.getActionState, actionName)
+  if okCur and cur == true then
+    pcall(app.changeActionState, actionName, false)
+  end
+  app.changeActionState(actionName, true)
+end
+
 local function mapSize(name)
   if name == "very_fine" or name == "veryThin" then return app.C.ToolSize_veryThin end
   if name == "fine" or name == "thin" then return app.C.ToolSize_thin end
@@ -193,6 +203,15 @@ local function applyColor(toolName, colorNum)
   pcall(app.changeActionState, "tool-color", colorNum)
 end
 
+local function toggleBooleanAction(actionName)
+  local okCur, cur = pcall(app.getActionState, actionName)
+  if okCur and type(cur) == "boolean" then
+    app.changeActionState(actionName, not cur)
+  else
+    app.activateAction(actionName)
+  end
+end
+
 local function dispatch(cmd, arg1, arg2)
   if cmd == "pen" then
     app.changeActionState("select-tool", app.C.Tool_pen)
@@ -205,8 +224,10 @@ local function dispatch(cmd, arg1, arg2)
     applyColor("pen", col)
     return true
   elseif cmd == "pen_size" then
+    local sz = mapSize(arg1)
     app.changeActionState("select-tool", app.C.Tool_pen)
-    app.changeActionState("tool-pen-size", mapSize(arg1))
+    app.changeActionState("tool-pen-size", sz)
+    pcall(app.changeActionState, "tool-size", sz)
     return true
 
   elseif cmd == "highlighter" then
@@ -217,8 +238,10 @@ local function dispatch(cmd, arg1, arg2)
     end
     return true
   elseif cmd == "highlighter_size" then
+    local sz = mapSize(arg1)
     app.changeActionState("select-tool", app.C.Tool_highlighter)
-    app.changeActionState("tool-highlighter-size", mapSize(arg1))
+    app.changeActionState("tool-highlighter-size", sz)
+    pcall(app.changeActionState, "tool-size", sz)
     return true
 
   elseif cmd == "eraser" then
@@ -235,45 +258,37 @@ local function dispatch(cmd, arg1, arg2)
     end
     return true
   elseif cmd == "eraser_size" then
+    local sz = mapSize(arg1)
     app.changeActionState("select-tool", app.C.Tool_eraser)
-    app.changeActionState("tool-eraser-size", mapSize(arg1))
+    app.changeActionState("tool-eraser-size", sz)
+    pcall(app.changeActionState, "tool-size", sz)
     return true
 
   elseif cmd == "draw_line" then
-    app.changeActionState("select-tool", app.C.Tool_pen)
-    clearDrawingTypes()
-    app.changeActionState("tool-draw-line", true)
+    enableDrawingType("tool-draw-line")
     return true
   elseif cmd == "draw_rect" then
-    app.changeActionState("select-tool", app.C.Tool_pen)
-    clearDrawingTypes()
-    app.changeActionState("tool-draw-rectangle", true)
+    enableDrawingType("tool-draw-rectangle")
     return true
   elseif cmd == "draw_ellipse" then
-    app.changeActionState("select-tool", app.C.Tool_pen)
-    clearDrawingTypes()
-    app.changeActionState("tool-draw-ellipse", true)
+    enableDrawingType("tool-draw-ellipse")
     return true
   elseif cmd == "draw_arrow" then
-    app.changeActionState("select-tool", app.C.Tool_pen)
-    clearDrawingTypes()
-    app.changeActionState("tool-draw-arrow", true)
+    enableDrawingType("tool-draw-arrow")
     return true
   elseif cmd == "draw_coords" then
-    app.changeActionState("select-tool", app.C.Tool_pen)
-    clearDrawingTypes()
-    app.changeActionState("tool-draw-coordinate-system", true)
+    enableDrawingType("tool-draw-coordinate-system")
     return true
   elseif cmd == "draw_shape_rec" then
-    app.changeActionState("select-tool", app.C.Tool_pen)
-    clearDrawingTypes()
-    app.changeActionState("tool-draw-shape-recognizer", true)
+    enableDrawingType("tool-draw-shape-recognizer")
     return true
   elseif cmd == "setsquare" then
-    app.activateAction("setsquare")
+    -- Stateful boolean action in Xournal++ 1.3.8 (ActionProperties<Action::SETSQUARE>)
+    toggleBooleanAction("setsquare")
     return true
   elseif cmd == "compass" then
-    app.activateAction("compass")
+    -- Stateful boolean action in Xournal++ 1.3.8 (ActionProperties<Action::COMPASS>)
+    toggleBooleanAction("compass")
     return true
 
   elseif cmd == "select_rect" then
@@ -335,18 +350,21 @@ local function dispatch(cmd, arg1, arg2)
     app.activateAction("delete-page")
     return true
   elseif cmd == "toggle_sidebar" then
-    local cur = app.getActionState("show-sidebar")
-    app.changeActionState("show-sidebar", not cur)
+    toggleBooleanAction("show-sidebar")
     return true
   elseif cmd == "page_bg" then
     if arg1 and arg1 ~= "" then
-      app.changeCurrentPageBackground(arg1)
+      -- Normalize legacy "isograph" alias to valid Xournal++ 1.3.8 format "isodotted"
+      local bg = arg1 == "isograph" and "isodotted" or arg1
+      app.changeCurrentPageBackground(bg)
       return true
     end
     return false, "missing bg type"
 
   elseif cmd == "zoom_fit" then
-    app.activateAction("zoom-fit")
+    -- Stateful boolean action in Xournal++ 1.3.8 (ActionProperties<Action::ZOOM_FIT>): reset then force true so it always snaps to fit!
+    pcall(app.changeActionState, "zoom-fit", false)
+    app.changeActionState("zoom-fit", true)
     return true
   elseif cmd == "zoom_100" then
     app.activateAction("zoom-100")
@@ -356,6 +374,25 @@ local function dispatch(cmd, arg1, arg2)
     return true
   elseif cmd == "zoom_out" then
     app.activateAction("zoom-out")
+    return true
+  elseif cmd == "restore_viewport" then
+    -- Zero-admin Scroll & Zoom Lock anchor restore: snap back any accidental pinch-zoom or page jump!
+    local targetZoom = tonumber(arg1)
+    local targetPage = tonumber(arg2)
+    if targetPage and targetPage >= 1 then
+      local okDoc, doc = pcall(app.getDocumentStructure)
+      if okDoc and type(doc) == "table" and type(doc["currentPage"]) == "number" then
+        if math.floor(doc["currentPage"]) ~= math.floor(targetPage) then
+          pcall(app.scrollToPage, math.floor(targetPage), false)
+        end
+      end
+    end
+    if targetZoom and targetZoom > 0.05 and targetZoom < 25.0 then
+      local okZ, curZ = pcall(app.getZoom)
+      if okZ and type(curZ) == "number" and math.abs(curZ - targetZoom) > 0.015 then
+        pcall(app.setZoom, targetZoom)
+      end
+    end
     return true
   elseif cmd == "sync" then
     return true

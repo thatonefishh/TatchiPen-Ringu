@@ -6,6 +6,9 @@ using TatchiPenRingu.Native;
 
 namespace TatchiPenRingu.UI;
 
+/// <summary>
+/// Sleek dark frosted-glass tray icon and custom dark Fluent context menu matching TatchiPen Ringu's radial ring.
+/// </summary>
 public sealed class TrayIconService : IDisposable
 {
     private readonly NotifyIcon _notifyIcon;
@@ -28,23 +31,41 @@ public sealed class TrayIconService : IDisposable
     {
         _currentIcon = CreateRingIcon(scrollLocked: false, paused: false);
 
-        var menu = new ContextMenuStrip();
-        menu.Items.Add("Open TatchiPen Ringu Settings", null, (_, _) => OpenSettingsRequested?.Invoke());
-        menu.Items.Add("Stylus Button Tester & Trigger...", null, (_, _) => OpenTesterRequested?.Invoke());
-        menu.Items.Add("Edit Ring & Sub-Menus...", null, (_, _) => OpenEditorRequested?.Invoke());
-        menu.Items.Add("Show Action Ring Now (Ctrl+Alt+Space)", null, (_, _) => TestRingRequested?.Invoke());
+        var menu = new ContextMenuStrip
+        {
+            Renderer = new DarkTrayMenuRenderer(),
+            BackColor = Color.FromArgb(18, 23, 33),
+            ForeColor = Color.FromArgb(241, 245, 249),
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Regular),
+            ShowImageMargin = false,
+            Padding = new Padding(4, 6, 4, 6)
+        };
+
+        var titleHeader = new ToolStripMenuItem($"{AppPaths.AppDisplayName}  v{AppPaths.CurrentVersion}")
+        {
+            Enabled = false,
+            ForeColor = Color.FromArgb(94, 234, 212),
+            Font = new Font("Segoe UI", 9f, FontStyle.Bold)
+        };
+        menu.Items.Add(titleHeader);
         menu.Items.Add(new ToolStripSeparator());
 
-        _scrollLockItem = new ToolStripMenuItem("Scroll & Zoom Lock: OFF", null, (_, _) => ToggleScrollLockRequested?.Invoke());
+        menu.Items.Add(MakeItem("Open Settings & Overview", () => OpenSettingsRequested?.Invoke()));
+        menu.Items.Add(MakeItem("Live Stylus Tester & Trigger...", () => OpenTesterRequested?.Invoke()));
+        menu.Items.Add(MakeItem("Visual Ring & Sub-Menu Editor...", () => OpenEditorRequested?.Invoke()));
+        menu.Items.Add(MakeItem("Show Action Ring Now (Ctrl+Alt+Space)", () => TestRingRequested?.Invoke()));
+        menu.Items.Add(new ToolStripSeparator());
+
+        _scrollLockItem = MakeItem("Scroll & Zoom Lock: OFF", () => ToggleScrollLockRequested?.Invoke());
         menu.Items.Add(_scrollLockItem);
-        menu.Items.Add("Open Compact Touch Keyboard", null, (_, _) => OpenKeyboardRequested?.Invoke());
+        menu.Items.Add(MakeItem("Open Compact Touch Keyboard", () => OpenKeyboardRequested?.Invoke()));
 
         menu.Items.Add(new ToolStripSeparator());
-        _pauseItem = new ToolStripMenuItem("Triggers Active (Click to Pause)", null, (_, _) => ToggleTriggersRequested?.Invoke());
+        _pauseItem = MakeItem("Triggers: Active (Click to Pause)", () => ToggleTriggersRequested?.Invoke());
         menu.Items.Add(_pauseItem);
-        menu.Items.Add("Check for Updates...", null, (_, _) => CheckUpdatesRequested?.Invoke());
+        menu.Items.Add(MakeItem("Check for Updates...", () => CheckUpdatesRequested?.Invoke()));
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Exit TatchiPen Ringu", null, (_, _) => ExitRequested?.Invoke());
+        menu.Items.Add(MakeItem("Exit TatchiPen Ringu", () => ExitRequested?.Invoke()));
 
         _notifyIcon = new NotifyIcon
         {
@@ -57,12 +78,26 @@ public sealed class TrayIconService : IDisposable
         _notifyIcon.DoubleClick += (_, _) => OpenSettingsRequested?.Invoke();
     }
 
+    private static ToolStripMenuItem MakeItem(string text, Action onClick)
+    {
+        var item = new ToolStripMenuItem(text)
+        {
+            ForeColor = Color.FromArgb(235, 240, 248),
+            Padding = new Padding(6, 4, 12, 4)
+        };
+        item.Click += (_, _) => onClick();
+        return item;
+    }
+
     public void UpdateState(bool scrollLocked, bool triggersEnabled)
     {
         if (_disposed) return;
 
         _scrollLockItem.Text = scrollLocked ? "Scroll & Zoom Lock: ON (Click to Unlock)" : "Scroll & Zoom Lock: OFF";
-        _pauseItem.Text = triggersEnabled ? "Triggers Active (Click to Pause)" : "Triggers PAUSED (Click to Resume)";
+        _scrollLockItem.ForeColor = scrollLocked ? Color.FromArgb(253, 224, 71) : Color.FromArgb(235, 240, 248);
+
+        _pauseItem.Text = triggersEnabled ? "Triggers: Active (Click to Pause)" : "Triggers: PAUSED (Click to Resume)";
+        _pauseItem.ForeColor = triggersEnabled ? Color.FromArgb(235, 240, 248) : Color.FromArgb(148, 163, 184);
 
         var oldIcon = _currentIcon;
         _currentIcon = CreateRingIcon(scrollLocked, paused: !triggersEnabled);
@@ -88,7 +123,7 @@ public sealed class TrayIconService : IDisposable
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Color.Transparent);
 
-            using var bgBrush = new SolidBrush(Color.FromArgb(245, 22, 26, 35));
+            using var bgBrush = new SolidBrush(Color.FromArgb(248, 18, 23, 33));
             g.FillEllipse(bgBrush, 1, 1, 30, 30);
 
             Color accent = paused
@@ -127,5 +162,80 @@ public sealed class TrayIconService : IDisposable
         _notifyIcon.Visible = false;
         _notifyIcon.Dispose();
         _currentIcon?.Dispose();
+    }
+
+    private sealed class DarkTrayMenuRenderer : ToolStripProfessionalRenderer
+    {
+        public DarkTrayMenuRenderer() : base(new DarkColorTable())
+        {
+            RoundedEdges = true;
+        }
+
+        protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
+        {
+            using var b = new SolidBrush(Color.FromArgb(18, 23, 33));
+            e.Graphics.FillRectangle(b, e.AffectedBounds);
+        }
+
+        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+        {
+            var r = new Rectangle(0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
+            using var p = new Pen(Color.FromArgb(42, 54, 76), 1f);
+            e.Graphics.DrawRectangle(p, r);
+        }
+
+        protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+        {
+            if (!e.Item.Enabled) return;
+            if (e.Item.Selected)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                var rect = new Rectangle(4, 1, e.Item.Width - 8, e.Item.Height - 2);
+                using var fill = new SolidBrush(Color.FromArgb(29, 43, 61));
+                using var path = RoundedRect(rect, 5);
+                e.Graphics.FillPath(fill, path);
+
+                using var accent = new SolidBrush(Color.FromArgb(0, 200, 168));
+                e.Graphics.FillRectangle(accent, rect.Left + 1, rect.Top + 4, 3, rect.Height - 8);
+            }
+        }
+
+        protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+        {
+            int y = e.Item.Height / 2;
+            using var pen = new Pen(Color.FromArgb(35, 46, 65), 1f);
+            e.Graphics.DrawLine(pen, 10, y, e.Item.Width - 10, y);
+        }
+
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            e.TextColor = !e.Item.Enabled
+                ? Color.FromArgb(94, 234, 212)
+                : (e.Item.Selected ? Color.White : e.Item.ForeColor);
+            base.OnRenderItemText(e);
+        }
+
+        private static GraphicsPath RoundedRect(Rectangle b, int r)
+        {
+            int d = r * 2;
+            var path = new GraphicsPath();
+            path.AddArc(b.X, b.Y, d, d, 180, 90);
+            path.AddArc(b.Right - d, b.Y, d, d, 270, 90);
+            path.AddArc(b.Right - d, b.Bottom - d, d, d, 0, 90);
+            path.AddArc(b.X, b.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+    }
+
+    private sealed class DarkColorTable : ProfessionalColorTable
+    {
+        public override Color ToolStripDropDownBackground => Color.FromArgb(18, 23, 33);
+        public override Color MenuBorder => Color.FromArgb(42, 54, 76);
+        public override Color MenuItemBorder => Color.Transparent;
+        public override Color MenuItemSelected => Color.FromArgb(29, 43, 61);
+        public override Color ImageMarginGradientBegin => Color.FromArgb(18, 23, 33);
+        public override Color ImageMarginGradientMiddle => Color.FromArgb(18, 23, 33);
+        public override Color ImageMarginGradientEnd => Color.FromArgb(18, 23, 33);
     }
 }

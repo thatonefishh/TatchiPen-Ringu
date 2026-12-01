@@ -53,6 +53,7 @@ public partial class App : Application
             AppLogger.Error("Unhandled domain exception", ex.ExceptionObject as Exception);
             EmergencyCleanup();
         };
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => EmergencyCleanup();
         DispatcherUnhandledException += (_, ex) =>
         {
             AppLogger.Error("Unhandled dispatcher exception", ex.Exception);
@@ -81,7 +82,7 @@ public partial class App : Application
         _updater = new AutoUpdateService();
 
         _inputHook = new InputHookService(Dispatcher, _settings);
-        _scrollLock = new ScrollZoomLockService(_settings, _inputHook);
+        _scrollLock = new ScrollZoomLockService(_settings, _inputHook, _bridge);
         await _scrollLock.InitializeAsync();
 
         _ringWindow = new ActionRingWindow(_settings, _ringLayout);
@@ -104,7 +105,7 @@ public partial class App : Application
         _trayIcon.ToggleScrollLockRequested += async () =>
         {
             if (_scrollLock is null || _settings is null) return;
-            bool locked = await _scrollLock.ToggleAsync();
+            bool locked = await _scrollLock.ToggleAsync(_targetForegroundHwnd);
             _trayIcon.UpdateState(locked, _settings.TriggersEnabled);
             _ = _mainWindow?.Dispatcher.BeginInvoke(() => _mainWindow.RefreshOverviewStatus());
         };
@@ -131,7 +132,10 @@ public partial class App : Application
             Shutdown(0);
         };
 
-        _bridge.StateUpdated += _ => { _mainWindow?.Dispatcher.BeginInvoke(() => _mainWindow.RefreshOverviewStatus()); };
+        _bridge.StateUpdated += st =>
+        {
+            _ = _mainWindow?.Dispatcher.BeginInvoke(() => _mainWindow.RefreshOverviewStatus());
+        };
         _scrollLock.LockStateChanged += locked =>
         {
             _ = Dispatcher.BeginInvoke(() =>
@@ -154,6 +158,10 @@ public partial class App : Application
             {
                 await _scrollLock.OnForegroundChangedAsync(Win32.IsXournalWindow(hwnd));
             }
+        };
+        _inputHook.FingerTouchEndedInXournal += hwnd =>
+        {
+            _ = _scrollLock?.OnFingerTouchEndedInXournalAsync(hwnd);
         };
 
         _instanceGuard.MessageReceived += msg =>
@@ -205,7 +213,7 @@ public partial class App : Application
         _inputHook.RingOverlayHwnd = _ringWindow.Hwnd;
         _triggerCount++;
         _mainWindow?.RecordTrigger();
-        AppLogger.Info($"Ring opened at ({screenX},{screenY}) reason={reason} xournalTarget={Win32.IsXournalWindow(fgHwnd)}");
+        AppLogger.Info($"Ring opened (reason={reason}, xournalTarget={Win32.IsXournalWindow(fgHwnd)})");
     }
 
     private void ShowTestRingAtCursor()
@@ -249,14 +257,20 @@ public partial class App : Application
         if (_bridge is null || _touchKeyboard is null || _clipboard is null || _appLauncher is null || _scrollLock is null || _settings is null)
             return;
 
-        await Task.Delay(24);
+        // Wait briefly after pointer-up so stylus/mouse release settles cleanly before dispatching shortcuts or Shell UI
+        await Task.Delay(35);
 
         try
         {
             switch (action.Kind)
             {
                 case RingActionKind.XournalCommand:
-                    await _bridge.ExecuteCommandAsync(_targetForegroundHwnd, action.Command, action.Arg1, action.Arg2);
+                    bool ok = await _bridge.ExecuteCommandAsync(_targetForegroundHwnd, action.Command, action.Arg1, action.Arg2);
+                    if (ok && (action.Command.StartsWith("zoom_", StringComparison.OrdinalIgnoreCase) ||
+                               action.Command.StartsWith("page_", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        _scrollLock.RefreshAnchorFromState(_bridge.LastState);
+                    }
                     break;
 
                 case RingActionKind.CustomShortcut:
@@ -268,9 +282,12 @@ public partial class App : Application
                     break;
 
                 case RingActionKind.ToggleScrollZoomLock:
-                    bool locked = await _scrollLock.ToggleAsync();
+                    bool locked = await _scrollLock.ToggleAsync(_targetForegroundHwnd);
+                    string modeDesc = _scrollLock.IsHardwareTouchTaskReady
+                        ? "Hardware finger-touch mute + wheel lock active."
+                        : "Wheel/trackpad blocked + Xournal++ Zoom/Page Anchor Lock active.";
                     _trayIcon?.ShowBalloon("Scroll & Zoom Palm Guard",
-                        locked ? "Scroll & Zoom LOCKED for Xournal++" : "Scroll & Zoom UNLOCKED");
+                        locked ? $"LOCKED: {modeDesc}" : "Scroll & Zoom UNLOCKED");
                     break;
 
                 case RingActionKind.OpenCompactKeyboard:
@@ -285,7 +302,7 @@ public partial class App : Application
                     await _bridge.ExecuteCommandAsync(_targetForegroundHwnd, action.Command, action.Arg1, action.Arg2);
                     if (action.ForceCompactKeyboard || _settings.AutoOpenCompactKeyboardOnText)
                     {
-                        await Task.Delay(50);
+                        await Task.Delay(45);
                         await _touchKeyboard.OpenFloatingCompactKeyboardAsync();
                     }
                     break;

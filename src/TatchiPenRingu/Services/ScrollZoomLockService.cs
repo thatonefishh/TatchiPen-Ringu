@@ -1,9 +1,18 @@
 using System.Diagnostics;
 using TatchiPenRingu.Core;
 using TatchiPenRingu.Input;
+using TatchiPenRingu.Native;
 
 namespace TatchiPenRingu.Services;
 
+/// <summary>
+/// Multi-layer Scroll &amp; Zoom Palm Guard for Xournal++ (runs 100% unprivileged asInvoker):
+///   Layer 1 (Zero Admin): Blocks wheel, horizontal wheel, trackpad scroll, and touch-emulated mouse scroll via WH_MOUSE_LL.
+///   Layer 2 (Zero Admin): Snapshots Xournal++'s locked Zoom &amp; Page via TatchiPenRinguBridge and automatically snaps back
+///                         any accidental finger pinch-zoom or page jump detected by the HID touchscreen monitor!
+///   Layer 3 (Optional 1-Time Standard UAC): Hardware-level finger touchscreen mute (HID\ELAN2514&amp;COL01 only — NEVER COL04 stylus)
+///                         with user-executable Scheduled Tasks and automatic crash/sleep/focus-change recovery.
+/// </summary>
 public sealed class ScrollZoomLockService : IDisposable
 {
     private const string DisableTaskName = "TatchiPenRinguTouchDisable";
@@ -11,21 +20,28 @@ public sealed class ScrollZoomLockService : IDisposable
 
     private readonly AppSettings _settings;
     private readonly InputHookService _inputHook;
+    private readonly XournalBridgeService _bridge;
     private bool _isLocked;
     private bool _hardwareTouchCurrentlyDisabled;
     private bool _hardwareTasksInstalled;
     private string? _detectedTouchInstanceId;
+    private double _lockedZoom;
+    private int _lockedPage;
+    private long _lastRestoreMs;
 
     public bool IsLocked => _isLocked;
     public bool IsHardwareTouchTaskReady => _hardwareTasksInstalled;
     public string? DetectedTouchScreenId => _detectedTouchInstanceId;
+    public double LockedZoom => _lockedZoom;
+    public int LockedPage => _lockedPage;
 
     public event Action<bool>? LockStateChanged;
 
-    public ScrollZoomLockService(AppSettings settings, InputHookService inputHook)
+    public ScrollZoomLockService(AppSettings settings, InputHookService inputHook, XournalBridgeService bridge)
     {
         _settings = settings;
         _inputHook = inputHook;
+        _bridge = bridge;
     }
 
     public async Task InitializeAsync()
@@ -53,13 +69,13 @@ public sealed class ScrollZoomLockService : IDisposable
         AppLogger.Info($"ScrollZoomLockService ready (touchId={_detectedTouchInstanceId ?? "none"}, hwTaskReady={_hardwareTasksInstalled})");
     }
 
-    public async Task<bool> ToggleAsync()
+    public async Task<bool> ToggleAsync(IntPtr targetXournalHwnd = default)
     {
-        await SetLockedAsync(!_isLocked, "user_toggle").ConfigureAwait(false);
+        await SetLockedAsync(!_isLocked, "user_toggle", targetXournalHwnd).ConfigureAwait(false);
         return _isLocked;
     }
 
-    public async Task SetLockedAsync(bool locked, string reason)
+    public async Task SetLockedAsync(bool locked, string reason, IntPtr targetXournalHwnd = default)
     {
         if (_isLocked == locked && (!locked || !_hardwareTasksInstalled || _hardwareTouchCurrentlyDisabled))
             return;
@@ -67,9 +83,21 @@ public sealed class ScrollZoomLockService : IDisposable
         _isLocked = locked;
         _inputHook.IsScrollZoomLocked = locked;
 
-        if (_hardwareTasksInstalled)
+        if (locked)
         {
-            if (locked)
+            // Layer 2 (Zero-Admin): Snapshot exact Xournal++ zoom & page so accidental finger pinch-zooms/page jumps auto-revert!
+            IntPtr xHwnd = targetXournalHwnd != IntPtr.Zero ? targetXournalHwnd : Win32.GetForegroundWindow();
+            if (Win32.IsXournalWindow(xHwnd))
+            {
+                var st = await _bridge.SyncStateAsync(xHwnd).ConfigureAwait(false);
+                if (st is not null && st.Zoom > 0.05)
+                {
+                    _lockedZoom = st.Zoom;
+                    _lockedPage = Math.Max(1, st.Page);
+                }
+            }
+
+            if (_hardwareTasksInstalled)
             {
                 _settings.TouchLockWasActive = true;
                 _settings.Save();
@@ -78,14 +106,50 @@ public sealed class ScrollZoomLockService : IDisposable
                     _hardwareTouchCurrentlyDisabled = true;
                 }
             }
-            else
+        }
+        else
+        {
+            _lockedZoom = 0;
+            _lockedPage = 0;
+            if (_hardwareTasksInstalled || _hardwareTouchCurrentlyDisabled)
             {
                 await EnsureHardwareTouchEnabledAsync(reason).ConfigureAwait(false);
             }
         }
 
-        AppLogger.Info($"Scroll/Zoom Lock set to {locked} (reason={reason}, hwTouchMuted={_hardwareTouchCurrentlyDisabled})");
+        AppLogger.Info($"Scroll/Zoom Lock set to {locked} (reason={reason}, hwTouchMuted={_hardwareTouchCurrentlyDisabled}, anchorZoom={_lockedZoom:F3}, anchorPage={_lockedPage})");
         LockStateChanged?.Invoke(_isLocked);
+    }
+
+    /// <summary>
+    /// Called when an intentional Zoom or Page action is run from the ring while locked, so the anchor updates cleanly.
+    /// </summary>
+    public void RefreshAnchorFromState(XournalState state)
+    {
+        if (!_isLocked || !state.BridgeResponded) return;
+        if (state.Zoom > 0.05) _lockedZoom = state.Zoom;
+        if (state.Page >= 1) _lockedPage = state.Page;
+    }
+
+    /// <summary>
+    /// Called by HID touchscreen event monitor (Zero-Admin Layer 2) when a finger/palm touch ends in Xournal++
+    /// while Lock is ON and hardware touch mute isn't active: immediately reverts any accidental pinch-zoom or page jump!
+    /// </summary>
+    public async Task OnFingerTouchEndedInXournalAsync(IntPtr xournalHwnd)
+    {
+        if (!_isLocked || _hardwareTouchCurrentlyDisabled || _lockedZoom <= 0.05)
+            return;
+
+        long now = Environment.TickCount64;
+        if (now - _lastRestoreMs < 350) return;
+        _lastRestoreMs = now;
+
+        // Small settle delay for GTK3 touch inertial scroll/zoom gesture completion
+        await Task.Delay(140).ConfigureAwait(false);
+        if (!_isLocked || !Win32.IsXournalWindow(Win32.GetForegroundWindow()))
+            return;
+
+        await _bridge.RestoreLockedViewportAsync(xournalHwnd, _lockedZoom, _lockedPage).ConfigureAwait(false);
     }
 
     public async Task OnForegroundChangedAsync(bool isXournalActive)
@@ -110,6 +174,8 @@ public sealed class ScrollZoomLockService : IDisposable
     public void EmergencyUnlockSync(string reason)
     {
         _isLocked = false;
+        _lockedZoom = 0;
+        _lockedPage = 0;
         _inputHook.IsScrollZoomLocked = false;
         if (_hardwareTouchCurrentlyDisabled || _settings.TouchLockWasActive)
         {
@@ -126,23 +192,41 @@ public sealed class ScrollZoomLockService : IDisposable
         LockStateChanged?.Invoke(false);
     }
 
+    /// <summary>
+    /// Optional one-time standard UAC setup: creates two tightly-scoped Windows Scheduled Tasks
+    /// (Disable/Enable ONLY the finger touchscreen device ID, NEVER the stylus) AND grants the current user
+    /// direct execute permission so unprivileged TatchiPen Ringu can toggle them seamlessly with 0 UAC prompts thereafter!
+    /// </summary>
     public async Task<(bool Success, string Message)> InstallHardwareTouchTasksWithUacAsync()
     {
         var touchId = _detectedTouchInstanceId ?? await DetectTouchScreenInstanceIdAsync().ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(touchId))
             return (false, "No separate HID touchscreen device was detected.");
 
-        if (touchId.Contains("COL04", StringComparison.OrdinalIgnoreCase))
-            return (false, "Safety guard aborted setup because device ID matched stylus collection.");
+        if (!InputSanitizer.IsSafeDeviceInstanceId(touchId))
+            return (false, "Safety guard aborted setup because device ID failed validation or matched stylus collection.");
 
         try
         {
-            var escapedId = touchId.Replace("\"", "");
-            string cmd =
-                $"schtasks /Create /TN \"{DisableTaskName}\" /TR \"pnputil.exe /disable-device \\\"{escapedId}\\\"\" /SC ONCE /ST 00:00 /RL HIGHEST /RU SYSTEM /F && " +
-                $"schtasks /Create /TN \"{EnableTaskName}\" /TR \"pnputil.exe /enable-device \\\"{escapedId}\\\"\" /SC ONCE /ST 00:00 /RL HIGHEST /RU SYSTEM /F";
+            string currentUser = $"{Environment.UserDomainName}\\{Environment.UserName}";
+            string psScript =
+                $"$ErrorActionPreference='Stop'; " +
+                $"$id='{touchId}'; " +
+                $"$actDis=New-ScheduledTaskAction -Execute 'pnputil.exe' -Argument ('/disable-device \"'+$id+'\"'); " +
+                $"$actEn=New-ScheduledTaskAction -Execute 'pnputil.exe' -Argument ('/enable-device \"'+$id+'\"'); " +
+                $"$prin=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest; " +
+                $"$set=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 15); " +
+                $"Register-ScheduledTask -TaskName '{DisableTaskName}' -Action $actDis -Principal $prin -Settings $set -Force | Out-Null; " +
+                $"Register-ScheduledTask -TaskName '{EnableTaskName}' -Action $actEn -Principal $prin -Settings $set -Force | Out-Null; " +
+                $"$svc=New-Object -ComObject Schedule.Service; $svc.Connect(); $folder=$svc.GetFolder('\\'); " +
+                $"$sid=(New-Object System.Security.Principal.NTAccount('{currentUser.Replace("'", "''")}')).Translate([System.Security.Principal.SecurityIdentifier]).Value; " +
+                $"foreach($tn in @('{DisableTaskName}','{EnableTaskName}')){{ " +
+                $"  $t=$folder.GetTask($tn); $sddl=$t.GetSecurityDescriptor(0xF); " +
+                $"  if($sddl -notlike \"*$sid*\"){{ $t.SetSecurityDescriptor($sddl + \"(A;;GRGX;;;$sid)\", 0) }} " +
+                $"}}";
 
-            var psi = new ProcessStartInfo("cmd.exe", $"/c {cmd}")
+            string encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(psScript));
+            var psi = new ProcessStartInfo("powershell.exe", $"-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded}")
             {
                 UseShellExecute = true,
                 Verb = "runas",
@@ -155,8 +239,8 @@ public sealed class ScrollZoomLockService : IDisposable
 
             _hardwareTasksInstalled = await CheckHardwareTasksInstalledAsync().ConfigureAwait(false);
             return _hardwareTasksInstalled
-                ? (true, $"Full touchscreen palm-lock enabled for {touchId} (stylus stays 100% active).")
-                : (false, "Scheduled tasks were not created (UAC declined or denied).");
+                ? (true, $"Full hardware finger-touch mute enabled for {touchId} (stylus stays 100% active, zero UAC prompts from now on).")
+                : (false, "Scheduled tasks were not created (UAC declined or denied). Zero-admin Wheel + Zoom/Page Anchor Lock remains active.");
         }
         catch (Exception ex)
         {
@@ -195,7 +279,7 @@ public sealed class ScrollZoomLockService : IDisposable
             if (proc is null) return null;
             var output = (await proc.StandardOutput.ReadToEndAsync().ConfigureAwait(false)).Trim();
             await proc.WaitForExitAsync().ConfigureAwait(false);
-            return string.IsNullOrWhiteSpace(output) ? null : output;
+            return InputSanitizer.IsSafeDeviceInstanceId(output) ? output : null;
         }
         catch
         {

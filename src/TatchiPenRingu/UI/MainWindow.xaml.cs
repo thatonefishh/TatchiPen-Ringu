@@ -240,12 +240,39 @@ public partial class MainWindow : Window
 
     public void RefreshOverviewStatus()
     {
+        bool hooksOk = _inputHook.IsMouseHookActive && _inputHook.IsHidPenActive;
         HookStatusText.Text = _inputHook.IsMouseHookActive
-            ? (_inputHook.IsHidPenActive ? "Hooks: Active (HID Raw Pen + Mouse)" : "Hooks: Active (Mouse/Ink)")
+            ? (_inputHook.IsHidPenActive
+                ? "Hooks: Active (HID Raw Pen + Hotkey • Zero Always-On Keylogger)"
+                : "Hooks: Active (Mouse/Ink + Hotkey)")
             : "Hooks: Inactive";
         HookStatusText.Foreground = new SolidColorBrush(_inputHook.IsMouseHookActive
             ? Color.FromRgb(52, 211, 153)
             : Color.FromRgb(248, 113, 113));
+
+        if (HeaderStatusText is not null && HeaderStatusDot is not null)
+        {
+            if (!_settings.TriggersEnabled)
+            {
+                HeaderStatusText.Text = "Triggers Paused";
+                HeaderStatusDot.Fill = new SolidColorBrush(Color.FromRgb(148, 163, 184));
+            }
+            else if (_scrollLock.IsLocked)
+            {
+                HeaderStatusText.Text = "Scroll & Zoom Locked";
+                HeaderStatusDot.Fill = new SolidColorBrush(Color.FromRgb(245, 158, 11));
+            }
+            else if (hooksOk)
+            {
+                HeaderStatusText.Text = "HID Pen Active";
+                HeaderStatusDot.Fill = new SolidColorBrush(Color.FromRgb(52, 211, 153));
+            }
+            else
+            {
+                HeaderStatusText.Text = "Standby";
+                HeaderStatusDot.Fill = new SolidColorBrush(Color.FromRgb(248, 113, 113));
+            }
+        }
 
         string btnLabel = _settings.TriggerButton switch
         {
@@ -289,7 +316,9 @@ public partial class MainWindow : Window
         };
 
         ScrollLockStatusText.Text = _scrollLock.IsLocked
-            ? (_scrollLock.IsHardwareTouchTaskReady ? "Scroll & Zoom: LOCKED (Touch + Wheel)" : "Scroll & Zoom: LOCKED (Wheel + Touch-Mouse)")
+            ? (_scrollLock.IsHardwareTouchTaskReady
+                ? "Scroll & Zoom: LOCKED (Hardware Touch Mute + Wheel)"
+                : "Scroll & Zoom: LOCKED (Wheel + Zoom/Page Anchor)")
             : "Scroll & Zoom: Unlocked";
         ScrollLockStatusText.Foreground = new SolidColorBrush(_scrollLock.IsLocked
             ? Color.FromRgb(245, 158, 11)
@@ -297,14 +326,14 @@ public partial class MainWindow : Window
 
         BtnToggleScrollLock.Content = _scrollLock.IsLocked ? "Unlock Scroll & Zoom" : "Lock Scroll & Zoom";
         BtnSetupTouchHardware.Content = _scrollLock.IsHardwareTouchTaskReady
-            ? "Full Touchscreen Lock: Ready"
-            : "Enable Full Touchscreen Lock (Admin Setup)";
+            ? "Hardware Finger Mute: Ready"
+            : "Enable Hardware Finger Mute (1-Time UAC)";
 
         if (!string.IsNullOrWhiteSpace(_scrollLock.DetectedTouchScreenId))
         {
             TouchHardwareInfoText.Text = _scrollLock.IsHardwareTouchTaskReady
-                ? $"Full touchscreen palm lock is configured for {_scrollLock.DetectedTouchScreenId}. Stylus pen stays 100% active and touch auto-unlocks whenever you leave Xournal++, sleep, or exit."
-                : $"Detected separate touchscreen ({_scrollLock.DetectedTouchScreenId}). Wheel/trackpad lock works immediately; click below for optional one-time Windows UAC setup to mute finger touch completely while writing.";
+                ? $"Hardware finger-touch mute is ready for {_scrollLock.DetectedTouchScreenId} (zero UAC prompts when toggling). Stylus pen stays 100% active and touch auto-unlocks whenever you leave Xournal++, sleep, or exit."
+                : $"Zero-Admin Wheel/Trackpad + Xournal++ Zoom/Page Anchor Lock works immediately out of the box! For total driver-level finger mute on {_scrollLock.DetectedTouchScreenId} (keeping stylus 100% active), run the optional 1-time setup below.";
         }
 
         string startupState = StartupManager.IsEnabled() ? "Enabled" : "Disabled";
@@ -456,7 +485,8 @@ public partial class MainWindow : Window
             string usagesText = snap.ActiveUsages is { Length: > 0 }
                 ? string.Join(", ", snap.ActiveUsages.Select(Win32.FormatHidUsageName))
                 : "None (Pen out of hover range)";
-            LblLiveHidUsages.Text = $"HID Raw Input: {usagesText}";
+            string posText = snap.HasScreenPosition ? $"  •  Pen Tip: ({snap.ScreenX}, {snap.ScreenY})" : "";
+            LblLiveHidUsages.Text = $"HID: {usagesText}{posText}";
 
             bool matchesTrigger = _inputHook.TriggerEngine.EvaluateTargetButtonDown(in snap);
             LblTriggerMatchStatus.Text = matchesTrigger ? "Trigger Match: ACTIVE" : "Trigger Match: Idle";
@@ -928,10 +958,18 @@ public partial class MainWindow : Window
 
     private void SaveLayout_Click(object sender, RoutedEventArgs e)
     {
+        if (!RingLayoutStore.ValidateLayout(_workingLayout, out var validationError))
+        {
+            EditorStatusText.Text = $"Cannot save: {validationError}";
+            EditorStatusText.Foreground = new SolidColorBrush(Color.FromRgb(248, 113, 113));
+            return;
+        }
+
         var saved = _workingLayout.Select(i => i.Clone()).ToList();
         RingLayoutStore.Save(saved);
         LayoutSaved?.Invoke(saved);
-        EditorStatusText.Text = $"Saved {saved.Count} slices cleanly! Your Action Ring is updated immediately.";
+        EditorStatusText.Foreground = PillActiveFg;
+        EditorStatusText.Text = $"Validated & saved {saved.Count} slices cleanly! Your Action Ring is updated immediately.";
     }
 
     private void ResetLayout_Click(object sender, RoutedEventArgs e)
@@ -1112,7 +1150,7 @@ public partial class MainWindow : Window
         _settings.EnableFallbackHotkey = ChkFallbackHotkey.IsChecked == true;
         _settings.AutoCheckUpdatesOnStartup = ChkAutoCheckUpdates.IsChecked == true;
         _settings.Save();
-
+        _inputHook.ApplySettings();
         StartupManager.SetEnabled(_settings.StartWithWindows);
         SettingsChanged?.Invoke();
         RefreshOverviewStatus();
@@ -1150,7 +1188,7 @@ public partial class MainWindow : Window
     private void AddAllowedApp_Click(object sender, RoutedEventArgs e)
     {
         var name = AppSettings.NormalizeProcName(TxtNewAllowedApp.Text);
-        if (string.IsNullOrWhiteSpace(name)) return;
+        if (!InputSanitizer.IsValidProcessName(name)) return;
         if (!_settings.AllowedProcessNames.Contains(name, StringComparer.OrdinalIgnoreCase))
         {
             _settings.AllowedProcessNames.Add(name);

@@ -7,6 +7,14 @@ using TatchiPenRingu.Native;
 
 namespace TatchiPenRingu.Input;
 
+/// <summary>
+/// Privacy-hardened, zero-polling input coordinator:
+/// - NEVER logs or stores unrelated keystrokes or inputs.
+/// - Uses OS RegisterHotKey (Ctrl+Alt+Space) instead of an always-on WH_KEYBOARD_LL hook.
+/// - Installs a minimal Esc/task-switch keyboard hook ONLY while the Action Ring is visibly open,
+///   and immediately unhooks it when the ring closes!
+/// - Uses exact hovering pen HID X/Y coordinates so the ring opens dead-center at the stylus tip.
+/// </summary>
 public sealed class InputHookService : IDisposable
 {
     private readonly Dispatcher _dispatcher;
@@ -17,11 +25,12 @@ public sealed class InputHookService : IDisposable
     private readonly DispatcherTimer _hidHoldTimer;
 
     private readonly Win32.LowLevelHookProc _mouseProc;
-    private readonly Win32.LowLevelHookProc _keyboardProc;
+    private readonly Win32.LowLevelHookProc _ringOpenKeyboardProc;
     private readonly Win32.WinEventDelegate _foregroundProc;
 
+    private IntPtr _moduleHandle;
     private IntPtr _mouseHook;
-    private IntPtr _keyboardHook;
+    private IntPtr _ringOpenKeyboardHook;
     private IntPtr _foregroundHook;
     private bool _disposed;
     private bool _ringVisible;
@@ -29,16 +38,27 @@ public sealed class InputHookService : IDisposable
     private bool _liveTesterCaptureActive;
     private IntPtr _ringOwnerHwnd;
 
+    private bool _hasLastHidScreenPos;
+    private int _lastHidScreenX;
+    private int _lastHidScreenY;
+    private long _lastHidScreenPosMs;
+
     public event Action<int, int, IntPtr, string>? RingTriggerRequested;
     public event Action<string>? EmergencyDismissRequested;
     public event Action<IntPtr>? ForegroundWindowChanged;
+    public event Action<IntPtr>? FingerTouchEndedInXournal;
     public event Action<HidPenSnapshot>? LivePenSnapshotReceived;
     public event Action<string>? LiveMouseEventReceived;
 
     public bool IsRingVisible
     {
         get => _ringVisible;
-        set => _ringVisible = value;
+        set
+        {
+            if (_ringVisible == value) return;
+            _ringVisible = value;
+            UpdateConditionalEscapeHook(value);
+        }
     }
 
     public bool IsScrollZoomLocked
@@ -61,7 +81,8 @@ public sealed class InputHookService : IDisposable
 
     public StylusTriggerEngine TriggerEngine => _triggerEngine;
     public bool IsMouseHookActive => _mouseHook != IntPtr.Zero;
-    public bool IsKeyboardHookActive => _keyboardHook != IntPtr.Zero;
+    public bool IsKeyboardHookActive => _ringOpenKeyboardHook != IntPtr.Zero;
+    public bool IsFallbackHotkeyActive => _hidPenMonitor.IsFallbackHotkeyRegistered;
     public bool IsHidPenActive => _hidPenMonitor.IsRegistered;
 
     public InputHookService(Dispatcher dispatcher, AppSettings settings)
@@ -73,6 +94,8 @@ public sealed class InputHookService : IDisposable
 
         _hidPenMonitor = new HidPenMonitor();
         _hidPenMonitor.PenSnapshotReceived += OnHidPenSnapshot;
+        _hidPenMonitor.FingerTouchEnded += OnFingerTouchEnded;
+        _hidPenMonitor.FallbackHotkeyPressed += OnFallbackHotkeyPressed;
 
         _deferTimer = new DispatcherTimer(DispatcherPriority.Send, _dispatcher);
         _deferTimer.Tick += OnDeferTimerTick;
@@ -81,7 +104,7 @@ public sealed class InputHookService : IDisposable
         _hidHoldTimer.Tick += OnHidHoldTimerTick;
 
         _mouseProc = MouseHookCallback;
-        _keyboardProc = KeyboardHookCallback;
+        _ringOpenKeyboardProc = RingOpenKeyboardHookCallback;
         _foregroundProc = ForegroundEventCallback;
     }
 
@@ -97,18 +120,19 @@ public sealed class InputHookService : IDisposable
         _triggerEngine.DoubleTapWindowMs = Math.Clamp(_settings.DoubleTapWindowMs, 200, 600);
         _triggerEngine.SecondTapWaitMs = Math.Clamp(_settings.DoubleTapWindowMs - 70, 120, 420);
         _triggerEngine.HoverDoubleTapWindowMs = Math.Clamp(_settings.HoverHoldArmWindowMs, 280, 900);
+
+        _hidPenMonitor?.SetFallbackHotkeyEnabled(_settings.EnableFallbackHotkey);
     }
 
     public void Start()
     {
-        _hidPenMonitor.Start();
+        _hidPenMonitor.Start(registerFallbackHotkey: _settings.EnableFallbackHotkey);
 
         using var curProc = Process.GetCurrentProcess();
         using var curMod = curProc.MainModule;
-        IntPtr hMod = Win32.GetModuleHandle(curMod?.ModuleName);
+        _moduleHandle = Win32.GetModuleHandle(curMod?.ModuleName);
 
-        _mouseHook = Win32.SetWindowsHookEx(Win32.WH_MOUSE_LL, _mouseProc, hMod, 0);
-        _keyboardHook = Win32.SetWindowsHookEx(Win32.WH_KEYBOARD_LL, _keyboardProc, hMod, 0);
+        _mouseHook = Win32.SetWindowsHookEx(Win32.WH_MOUSE_LL, _mouseProc, _moduleHandle, 0);
         _foregroundHook = Win32.SetWinEventHook(
             Win32.EVENT_SYSTEM_FOREGROUND,
             Win32.EVENT_SYSTEM_FOREGROUND,
@@ -121,7 +145,7 @@ public sealed class InputHookService : IDisposable
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         SystemEvents.SessionSwitch += OnSessionSwitch;
 
-        AppLogger.Info($"InputHookService started (mouseHook={IsMouseHookActive}, kbHook={IsKeyboardHookActive}, hidPen={IsHidPenActive}, fgHook={_foregroundHook != IntPtr.Zero}, button={_settings.TriggerButton}, gesture={_settings.TriggerGesture}, firstUsage=0x{_settings.FirstButtonHidUsage:X2})");
+        AppLogger.Info($"InputHookService started (mouseHook={IsMouseHookActive}, alwaysOnKbHook=False, hotkey={IsFallbackHotkeyActive}, hidPen={IsHidPenActive}, fgHook={_foregroundHook != IntPtr.Zero}, button={_settings.TriggerButton}, gesture={_settings.TriggerGesture}, firstUsage=0x{_settings.FirstButtonHidUsage:X2})");
     }
 
     public void ResetState()
@@ -134,8 +158,65 @@ public sealed class InputHookService : IDisposable
         });
     }
 
+    private void UpdateConditionalEscapeHook(bool install)
+    {
+        if (_disposed) return;
+        _dispatcher.BeginInvoke(() =>
+        {
+            if (_disposed) return;
+            if (install)
+            {
+                if (_ringOpenKeyboardHook == IntPtr.Zero && _moduleHandle != IntPtr.Zero)
+                {
+                    _ringOpenKeyboardHook = Win32.SetWindowsHookEx(Win32.WH_KEYBOARD_LL, _ringOpenKeyboardProc, _moduleHandle, 0);
+                }
+            }
+            else
+            {
+                if (_ringOpenKeyboardHook != IntPtr.Zero)
+                {
+                    Win32.UnhookWindowsHookEx(_ringOpenKeyboardHook);
+                    _ringOpenKeyboardHook = IntPtr.Zero;
+                }
+            }
+        });
+    }
+
+    private void OnFallbackHotkeyPressed()
+    {
+        if (!_settings.TriggersEnabled || !_settings.EnableFallbackHotkey) return;
+
+        if (_ringVisible)
+        {
+            EmergencyDismissRequested?.Invoke("hotkey_toggle_off");
+            return;
+        }
+
+        IntPtr fg = Win32.GetForegroundWindow();
+        var (x, y) = ResolveBestPenOrCursorPoint();
+        RingTriggerRequested?.Invoke(x, y, fg, "hotkey_ctrl_alt_space");
+    }
+
+    private void OnFingerTouchEnded()
+    {
+        if (!_scrollZoomLocked || _ringVisible) return;
+        IntPtr fg = Win32.GetForegroundWindow();
+        if (Win32.IsXournalWindow(fg))
+        {
+            FingerTouchEndedInXournal?.Invoke(fg);
+        }
+    }
+
     private void OnHidPenSnapshot(HidPenSnapshot snap)
     {
+        if (snap.HasScreenPosition)
+        {
+            _hasLastHidScreenPos = true;
+            _lastHidScreenX = snap.ScreenX;
+            _lastHidScreenY = snap.ScreenY;
+            _lastHidScreenPosMs = snap.TimestampMs;
+        }
+
         LivePenSnapshotReceived?.Invoke(snap);
 
         if (!_settings.TriggersEnabled || _liveTesterCaptureActive)
@@ -159,8 +240,8 @@ public sealed class InputHookService : IDisposable
 
             case HidTriggerActionKind.OpenRing:
                 _hidHoldTimer.Stop();
-                Win32.GetCursorPos(out var pt);
-                RingTriggerRequested?.Invoke(pt.X, pt.Y, fg, decision.Reason);
+                var (x, y) = ResolveExactPenPoint(in snap);
+                RingTriggerRequested?.Invoke(x, y, fg, decision.Reason);
                 break;
 
             case HidTriggerActionKind.ToggleCloseRing:
@@ -180,9 +261,26 @@ public sealed class InputHookService : IDisposable
         var decision = _triggerEngine.OnHidHoldTimerElapsed(Environment.TickCount64, allowed, _ringVisible);
         if (decision.Kind == HidTriggerActionKind.OpenRing)
         {
-            Win32.GetCursorPos(out var pt);
-            RingTriggerRequested?.Invoke(pt.X, pt.Y, fg, decision.Reason);
+            var (x, y) = ResolveBestPenOrCursorPoint();
+            RingTriggerRequested?.Invoke(x, y, fg, decision.Reason);
         }
+    }
+
+    private (int X, int Y) ResolveExactPenPoint(in HidPenSnapshot snap)
+    {
+        if (snap.HasScreenPosition)
+            return (snap.ScreenX, snap.ScreenY);
+
+        return ResolveBestPenOrCursorPoint();
+    }
+
+    private (int X, int Y) ResolveBestPenOrCursorPoint()
+    {
+        if (_hasLastHidScreenPos && (Environment.TickCount64 - _lastHidScreenPosMs) <= 450)
+            return (_lastHidScreenX, _lastHidScreenY);
+
+        Win32.GetCursorPos(out var pt);
+        return (pt.X, pt.Y);
     }
 
     private bool IsForegroundTargetAllowed(IntPtr fg)
@@ -205,6 +303,13 @@ public sealed class InputHookService : IDisposable
 
             int msg = wParam.ToInt32();
 
+            // Auto-calibrate HID pen orientation when OS receives a pen-driven pointer move (zero logging of coordinates)
+            if (msg == Win32.WM_MOUSEMOVE && Win32.IsPenExtraInfo(hookStruct.dwExtraInfo))
+            {
+                _hidPenMonitor.CalibrateOrientationFromPenCursor(hookStruct.pt.X, hookStruct.pt.Y, Environment.TickCount64);
+            }
+
+            // Live Stylus Tester in-memory readout ONLY when user explicitly opens Safe Test Mode
             if (_liveTesterCaptureActive && msg is Win32.WM_RBUTTONDOWN or Win32.WM_RBUTTONUP or Win32.WM_LBUTTONDOWN)
             {
                 string src = Win32.IsPenExtraInfo(hookStruct.dwExtraInfo)
@@ -216,10 +321,10 @@ public sealed class InputHookService : IDisposable
                     Win32.WM_RBUTTONUP => "WM_RBUTTONUP",
                     _ => "WM_LBUTTONDOWN"
                 };
-                _dispatcher.BeginInvoke(() => LiveMouseEventReceived?.Invoke($"{src} → {mName} at ({hookStruct.pt.X},{hookStruct.pt.Y})"));
+                _dispatcher.BeginInvoke(() => LiveMouseEventReceived?.Invoke($"{src} → {mName}"));
             }
 
-            // Layer 1 Scroll/Zoom Lock failsafe
+            // Layer 1 Scroll/Zoom Lock failsafe (blocks wheel, horizontal wheel, trackpad scroll & touch-mouse in Xournal++)
             if (_scrollZoomLocked && !_ringVisible)
             {
                 bool isWheel = msg is Win32.WM_MOUSEWHEEL or Win32.WM_MOUSEHWHEEL;
@@ -244,8 +349,6 @@ public sealed class InputHookService : IDisposable
                 return Win32.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
             }
 
-            // Mouse/Stylus Double-Right-Click interception ONLY active when DoubleRightClick or MouseDoubleRightClick is enabled!
-            // When using HID HoverShortPress/HoverHold/HoverDoubleTap for the stylus, single right-click passes with ZERO deferral!
             bool allowMouseDoubleClick = _settings.AllowMouseDoubleRightClick || _settings.TriggerGesture == StylusTriggerGesture.DoubleRightClick;
             if (!allowMouseDoubleClick)
                 return Win32.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
@@ -258,7 +361,6 @@ public sealed class InputHookService : IDisposable
                 bool isPen = Win32.IsPenExtraInfo(hookStruct.dwExtraInfo);
                 bool appAllowed = IsForegroundTargetAllowed(fg);
 
-                // If user uses HID HoverShortPress/HoverHold/HoverDoubleTap for pen, NEVER defer pen right-clicks!
                 bool interceptThisRightClick = appAllowed && (
                     (_settings.TriggerGesture == StylusTriggerGesture.DoubleRightClick && (isPen || _settings.AllowMouseDoubleRightClick)) ||
                     (!isPen && _settings.AllowMouseDoubleRightClick));
@@ -357,23 +459,25 @@ public sealed class InputHookService : IDisposable
         ApplyMoveOrTimerDecision(decision);
     }
 
-    private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    /// <summary>
+    /// Minimal conditional hook installed STRICTLY ONLY while the Action Ring overlay is visible.
+    /// Checks ONLY Esc / Win / Alt+Tab to dismiss the ring cleanly — NEVER inspects, stores, or logs any other keys.
+    /// </summary>
+    private IntPtr RingOpenKeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode < 0)
-            return Win32.CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
+        if (nCode < 0 || !_ringVisible)
+            return Win32.CallNextHookEx(_ringOpenKeyboardHook, nCode, wParam, lParam);
 
         try
         {
             var kb = Marshal.PtrToStructure<Win32.KBDLLHOOKSTRUCT>(lParam);
             if (Win32.IsSynthetic(kb.dwExtraInfo))
-                return Win32.CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
+                return Win32.CallNextHookEx(_ringOpenKeyboardHook, nCode, wParam, lParam);
 
             int msg = wParam.ToInt32();
-            bool isKeyDown = msg is Win32.WM_KEYDOWN or Win32.WM_SYSKEYDOWN;
-
-            if (isKeyDown)
+            if (msg is Win32.WM_KEYDOWN or Win32.WM_SYSKEYDOWN)
             {
-                if (kb.vkCode == Win32.VK_ESCAPE && (_ringVisible || !_triggerEngine.IsIdle))
+                if (kb.vkCode == Win32.VK_ESCAPE)
                 {
                     _triggerEngine.Reset();
                     _dispatcher.BeginInvoke(() =>
@@ -386,37 +490,17 @@ public sealed class InputHookService : IDisposable
                     return (IntPtr)1;
                 }
 
-                if (_ringVisible && (kb.vkCode == Win32.VK_LWIN || kb.vkCode == Win32.VK_RWIN ||
-                    (kb.vkCode == Win32.VK_TAB && (Win32.IsKeyDown(Win32.VK_LMENU) || Win32.IsKeyDown(Win32.VK_RMENU)))))
+                if (kb.vkCode is Win32.VK_LWIN or Win32.VK_RWIN ||
+                    (kb.vkCode == Win32.VK_TAB && (Win32.IsKeyDown(Win32.VK_LMENU) || Win32.IsKeyDown(Win32.VK_RMENU))))
                 {
                     _triggerEngine.Reset();
                     _dispatcher.BeginInvoke(() => EmergencyDismissRequested?.Invoke("task_switch_key"));
                 }
-
-                if (_settings.TriggersEnabled && _settings.EnableFallbackHotkey && kb.vkCode == Win32.VK_SPACE)
-                {
-                    bool ctrl = Win32.IsKeyDown(Win32.VK_LCONTROL) || Win32.IsKeyDown(Win32.VK_RCONTROL);
-                    bool alt = Win32.IsKeyDown(Win32.VK_LMENU) || Win32.IsKeyDown(Win32.VK_RMENU);
-                    if (ctrl && alt)
-                    {
-                        Win32.GetCursorPos(out var pt);
-                        IntPtr fg = Win32.GetForegroundWindow();
-                        _dispatcher.BeginInvoke(() =>
-                        {
-                            if (_ringVisible) EmergencyDismissRequested?.Invoke("hotkey_toggle_off");
-                            else RingTriggerRequested?.Invoke(pt.X, pt.Y, fg, "hotkey_ctrl_alt_space");
-                        });
-                        return (IntPtr)1;
-                    }
-                }
             }
         }
-        catch (Exception ex)
-        {
-            AppLogger.Error("KeyboardHookCallback exception", ex);
-        }
+        catch { }
 
-        return Win32.CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
+        return Win32.CallNextHookEx(_ringOpenKeyboardHook, nCode, wParam, lParam);
     }
 
     private void ForegroundEventCallback(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
@@ -469,7 +553,7 @@ public sealed class InputHookService : IDisposable
         try { _deferTimer.Stop(); _hidHoldTimer.Stop(); } catch { }
 
         if (_mouseHook != IntPtr.Zero) { Win32.UnhookWindowsHookEx(_mouseHook); _mouseHook = IntPtr.Zero; }
-        if (_keyboardHook != IntPtr.Zero) { Win32.UnhookWindowsHookEx(_keyboardHook); _keyboardHook = IntPtr.Zero; }
+        if (_ringOpenKeyboardHook != IntPtr.Zero) { Win32.UnhookWindowsHookEx(_ringOpenKeyboardHook); _ringOpenKeyboardHook = IntPtr.Zero; }
         if (_foregroundHook != IntPtr.Zero) { Win32.UnhookWinEvent(_foregroundHook); _foregroundHook = IntPtr.Zero; }
 
         _hidPenMonitor.Dispose();
