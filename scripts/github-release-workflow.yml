@@ -1,0 +1,48 @@
+name: Build and Release TatchiPen Ringu
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Run Automated Test Suite
+        run: dotnet run --project src/TatchiPenRingu.Tests/TatchiPenRingu.Tests.csproj -c Release
+
+      - name: Determine Version
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -match '^v(.+)$') { $v = $Matches[1] } else { $v = '1.0.0' }
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Publish, Build Inno Setup Installer & Generate Checksums
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Version "${{ steps.ver.outputs.version }}"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/TatchiPenRingu-Setup-v*.exe
+            dist/TatchiPenRingu-v*-win-x64.zip
+            dist/checksums.sha256
+          generate_release_notes: true

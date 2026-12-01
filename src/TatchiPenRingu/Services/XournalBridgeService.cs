@@ -1,0 +1,212 @@
+using System.IO;
+using System.Text.Json;
+using TatchiPenRingu.Core;
+using TatchiPenRingu.Native;
+
+namespace TatchiPenRingu.Services;
+
+public sealed class XournalState
+{
+    public string Nonce { get; set; } = "";
+    public bool Ok { get; set; }
+    public string Error { get; set; } = "";
+    public string Tool { get; set; } = "unknown";
+    public int Color { get; set; } = -1;
+    public int PenColor { get; set; } = -1;
+    public string PenSize { get; set; } = "";
+    public int HighlighterColor { get; set; } = -1;
+    public string EraserType { get; set; } = "";
+    public string EraserSize { get; set; } = "";
+    public string DrawingType { get; set; } = "";
+    public bool SidebarVisible { get; set; }
+    public double Zoom { get; set; } = 1.0;
+    public int Page { get; set; } = 1;
+    public int PageCount { get; set; } = 1;
+    public string PageBg { get; set; } = "";
+    public bool BridgeResponded { get; set; }
+}
+
+public sealed class XournalBridgeService
+{
+    private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNameCaseInsensitive = true };
+    private readonly SemaphoreSlim _dispatchLock = new(1, 1);
+
+    public XournalState LastState { get; private set; } = new();
+    public int TotalActionsExecuted { get; private set; }
+    public event Action<XournalState>? StateUpdated;
+
+    public bool IsTargetWindowValid(IntPtr targetHwnd)
+    {
+        return targetHwnd != IntPtr.Zero
+               && Win32.IsWindow(targetHwnd)
+               && Win32.IsWindowVisible(targetHwnd)
+               && Win32.IsXournalWindow(targetHwnd);
+    }
+
+    public async Task<bool> ExecuteCommandAsync(IntPtr targetHwnd, string cmd, string arg1 = "", string arg2 = "")
+    {
+        await _dispatchLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (!EnsureXournalForeground(targetHwnd))
+            {
+                AppLogger.Warn($"Blocked Xournal++ command '{cmd}' because Xournal++ is not the active/focused window.");
+                return false;
+            }
+
+            var nonce = Guid.NewGuid().ToString("N")[..8];
+            bool acked = await SendBridgeCommandCoreAsync(nonce, cmd, arg1, arg2).ConfigureAwait(false);
+            if (acked)
+            {
+                TotalActionsExecuted++;
+                return true;
+            }
+
+            AppLogger.Warn($"TatchiPenRinguBridge did not ack '{cmd}' in time; using built-in Xournal++ shortcut fallback.");
+            bool fallbackOk = ExecuteShortcutFallback(cmd);
+            if (fallbackOk) TotalActionsExecuted++;
+            return fallbackOk;
+        }
+        finally
+        {
+            _dispatchLock.Release();
+        }
+    }
+
+    public async Task<bool> ExecuteCustomShortcutAsync(IntPtr targetHwnd, string shortcutText)
+    {
+        await _dispatchLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (targetHwnd != IntPtr.Zero && Win32.IsWindow(targetHwnd) && Win32.IsWindowVisible(targetHwnd))
+            {
+                if (Win32.GetForegroundWindow() != targetHwnd)
+                {
+                    Win32.SetForegroundWindow(targetHwnd);
+                    await Task.Delay(30).ConfigureAwait(false);
+                }
+            }
+
+            bool ok = KeyboardSender.SendShortcutString(shortcutText);
+            if (ok) TotalActionsExecuted++;
+            return ok;
+        }
+        finally
+        {
+            _dispatchLock.Release();
+        }
+    }
+
+    private bool EnsureXournalForeground(IntPtr targetHwnd)
+    {
+        var fg = Win32.GetForegroundWindow();
+        if (Win32.IsXournalWindow(fg)) return true;
+
+        if (IsTargetWindowValid(targetHwnd))
+        {
+            Win32.SetForegroundWindow(targetHwnd);
+            for (int i = 0; i < 8; i++)
+            {
+                if (Win32.IsXournalWindow(Win32.GetForegroundWindow()))
+                    return true;
+                Thread.Sleep(10);
+            }
+        }
+
+        return Win32.IsXournalWindow(Win32.GetForegroundWindow());
+    }
+
+    private async Task<bool> SendBridgeCommandCoreAsync(string nonce, string cmd, string arg1, string arg2)
+    {
+        try
+        {
+            AppPaths.EnsureDirectories();
+            var line = $"{nonce}|{cmd}|{arg1}|{arg2}\n";
+            await File.WriteAllTextAsync(AppPaths.BridgeCmdTmpFile, line).ConfigureAwait(false);
+            File.Move(AppPaths.BridgeCmdTmpFile, AppPaths.BridgeCmdFile, overwrite: true);
+
+            if (!Win32.IsXournalWindow(Win32.GetForegroundWindow()))
+                return false;
+
+            KeyboardSender.SendKeyChord(Win32.VK_F9, ctrl: true, alt: true, shift: true);
+
+            var deadline = Environment.TickCount64 + 220;
+            while (Environment.TickCount64 < deadline)
+            {
+                await Task.Delay(12).ConfigureAwait(false);
+                var parsed = TryReadAck();
+                if (parsed is null) continue;
+
+                if (string.Equals(parsed.Nonce, nonce, StringComparison.Ordinal))
+                {
+                    parsed.BridgeResponded = true;
+                    LastState = parsed;
+                    StateUpdated?.Invoke(parsed);
+                    if (!parsed.Ok)
+                    {
+                        AppLogger.Warn($"Bridge reported error for '{cmd}': {parsed.Error}");
+                    }
+                    return parsed.Ok;
+                }
+            }
+
+            return false;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error($"Bridge dispatch failed for '{cmd}'", ex);
+            return false;
+        }
+    }
+
+    public XournalState? TryReadAck()
+    {
+        try
+        {
+            if (!File.Exists(AppPaths.BridgeAckFile)) return null;
+            using var fs = new FileStream(AppPaths.BridgeAckFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var reader = new StreamReader(fs);
+            var json = reader.ReadToEnd();
+            if (string.IsNullOrWhiteSpace(json)) return null;
+            return JsonSerializer.Deserialize<XournalState>(json, JsonOpts);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool ExecuteShortcutFallback(string cmd)
+    {
+        if (!Win32.IsXournalWindow(Win32.GetForegroundWindow()))
+            return false;
+
+        return cmd switch
+        {
+            "pen" or "pen_color" or "pen_size" => KeyboardSender.SendKeyChord((ushort)'P', ctrl: true, shift: true),
+            "highlighter" or "highlighter_size" => KeyboardSender.SendKeyChord((ushort)'H', ctrl: true, shift: true),
+            "eraser" or "eraser_mode" or "eraser_size" => KeyboardSender.SendKeyChord((ushort)'E', ctrl: true, shift: true),
+            "text" => KeyboardSender.SendKeyChord((ushort)'T', ctrl: true, shift: true),
+            "select_rect" => KeyboardSender.SendKeyChord((ushort)'R', ctrl: true, shift: true),
+            "select_lasso" => KeyboardSender.SendKeyChord((ushort)'G', ctrl: true, shift: true),
+            "select_object" => KeyboardSender.SendKeyChord((ushort)'O', ctrl: true, shift: true),
+            "vertical_space" => KeyboardSender.SendKeyChord((ushort)'V', ctrl: true, shift: true),
+            "hand" => KeyboardSender.SendKeyChord((ushort)'A', ctrl: true, shift: true),
+            "draw_shape_rec" => KeyboardSender.SendKeyChord((ushort)'1', ctrl: true),
+            "draw_rect" => KeyboardSender.SendKeyChord((ushort)'2', ctrl: true),
+            "draw_ellipse" => KeyboardSender.SendKeyChord((ushort)'3', ctrl: true),
+            "draw_arrow" => KeyboardSender.SendKeyChord((ushort)'4', ctrl: true),
+            "draw_coords" => KeyboardSender.SendKeyChord((ushort)'6', ctrl: true),
+            "draw_line" => KeyboardSender.SendKeyChord((ushort)'7', ctrl: true),
+            "undo" => KeyboardSender.SendKeyChord((ushort)'Z', ctrl: true),
+            "redo" => KeyboardSender.SendKeyChord((ushort)'Y', ctrl: true),
+            "copy" => KeyboardSender.SendKeyChord((ushort)'C', ctrl: true),
+            "paste" => KeyboardSender.SendKeyChord((ushort)'V', ctrl: true),
+            "delete_selection" => KeyboardSender.SendKeyChord(Win32.VK_DELETE),
+            "page_new_after" => KeyboardSender.SendKeyChord((ushort)'D', ctrl: true),
+            "page_delete" => KeyboardSender.SendKeyChord(Win32.VK_DELETE, ctrl: true, shift: true),
+            "toggle_sidebar" => KeyboardSender.SendKeyChord(Win32.VK_F12),
+            _ => false
+        };
+    }
+}
