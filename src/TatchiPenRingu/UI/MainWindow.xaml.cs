@@ -3,11 +3,13 @@ using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using TatchiPenRingu.Core;
 using TatchiPenRingu.Input;
 using TatchiPenRingu.Models;
+using TatchiPenRingu.Native;
 using TatchiPenRingu.Services;
 
 namespace TatchiPenRingu.UI;
@@ -22,12 +24,28 @@ public partial class MainWindow : Window
     private readonly AutoUpdateService _updater;
 
     private List<RingMainItem> _workingLayout;
+    private HwndSource? _hwndSource;
     private bool _suppressUiEvents = true;
     private bool _allowRealClose;
     private bool _capturingMainShortcut;
     private bool _capturingSubShortcut;
+    private bool _autoDetectingFirstButton;
+    private int _lastLoggedHidMask = -1;
+    private uint _lastLoggedPenFlags = uint.MaxValue;
     private UpdateCheckResult? _latestUpdateCheck;
     private int _triggerCount;
+
+    private static readonly SolidColorBrush PillIdleBg = new(Color.FromRgb(14, 19, 28));
+    private static readonly SolidColorBrush PillIdleBorder = new(Color.FromRgb(37, 49, 69));
+    private static readonly SolidColorBrush PillIdleFg = new(Color.FromRgb(139, 155, 180));
+
+    private static readonly SolidColorBrush PillActiveBg = new(Color.FromRgb(16, 52, 54));
+    private static readonly SolidColorBrush PillActiveBorder = new(Color.FromRgb(0, 200, 168));
+    private static readonly SolidColorBrush PillActiveFg = new(Color.FromRgb(94, 234, 212));
+
+    private static readonly SolidColorBrush PillWarnBg = new(Color.FromRgb(56, 36, 18));
+    private static readonly SolidColorBrush PillWarnBorder = new(Color.FromRgb(245, 158, 11));
+    private static readonly SolidColorBrush PillWarnFg = new(Color.FromRgb(253, 230, 138));
 
     public event Action? TestRingRequested;
     public event Action? SettingsChanged;
@@ -63,6 +81,14 @@ public partial class MainWindow : Window
         _suppressUiEvents = false;
 
         PreviewKeyDown += OnWindowPreviewKeyDown;
+        SourceInitialized += OnSourceInitialized;
+        IsVisibleChanged += (_, _) =>
+        {
+            if (!IsVisible) StopLiveTesterCapture();
+        };
+
+        _inputHook.LivePenSnapshotReceived += OnLiveHidPenSnapshot;
+        _inputHook.LiveMouseEventReceived += OnLiveMouseEvent;
     }
 
     public void AllowClose() => _allowRealClose = true;
@@ -90,19 +116,96 @@ public partial class MainWindow : Window
         });
     }
 
+    private void OnSourceInitialized(object? sender, EventArgs e)
+    {
+        var hwnd = new WindowInteropHelper(this).Handle;
+        _hwndSource = HwndSource.FromHwnd(hwnd);
+        _hwndSource?.AddHook(WndProc);
+    }
+
+    private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg is Win32.WM_POINTERENTER or Win32.WM_POINTERUPDATE or Win32.WM_POINTERDOWN or Win32.WM_POINTERUP or Win32.WM_POINTERLEAVE)
+        {
+            if (IsVisible && MainTabs.SelectedIndex == 1)
+            {
+                InspectPointerMessage(msg, wParam);
+            }
+        }
+        return IntPtr.Zero;
+    }
+
+    private void InspectPointerMessage(int msg, IntPtr wParam)
+    {
+        try
+        {
+            uint pointerId = Win32.GetPointerIdFromWParam(wParam);
+            if (!Win32.GetPointerType(pointerId, out int pointerType))
+                return;
+
+            string msgName = msg switch
+            {
+                Win32.WM_POINTERENTER => "ENTER",
+                Win32.WM_POINTERDOWN => "DOWN",
+                Win32.WM_POINTERUP => "UP",
+                Win32.WM_POINTERLEAVE => "LEAVE",
+                _ => "HOVER/MOVE"
+            };
+
+            if (pointerType == Win32.PT_PEN && Win32.GetPointerPenInfo(pointerId, out var penInfo))
+            {
+                var flags = new List<string>();
+                if ((penInfo.penFlags & Win32.PEN_FLAG_BARREL) != 0) flags.Add("BARREL");
+                if ((penInfo.penFlags & Win32.PEN_FLAG_ERASER) != 0) flags.Add("ERASER");
+                if ((penInfo.penFlags & Win32.PEN_FLAG_INVERTED) != 0) flags.Add("INVERTED");
+                string flagText = flags.Count > 0 ? string.Join(" + ", flags) : "NONE";
+
+                LblPointerPenInfo.Text =
+                    $"WM_POINTER ({msgName}) • Type: PEN  |  Flags: {flagText}  |  Pressure: {penInfo.pressure}/1024  |  Tilt: ({penInfo.tiltX}°, {penInfo.tiltY}°)";
+                LblPointerPenInfo.Foreground = flags.Count > 0 ? PillActiveFg : new SolidColorBrush(Color.FromRgb(226, 232, 240));
+
+                if (msg is Win32.WM_POINTERDOWN or Win32.WM_POINTERUP || penInfo.penFlags != _lastLoggedPenFlags)
+                {
+                    _lastLoggedPenFlags = penInfo.penFlags;
+                    AppendTesterLog($"[WM_POINTER {msgName}] PEN flags={flagText} pressure={penInfo.pressure} tilt=({penInfo.tiltX},{penInfo.tiltY})");
+                }
+            }
+            else if (msg is Win32.WM_POINTERDOWN or Win32.WM_POINTERUP)
+            {
+                string typeName = pointerType switch
+                {
+                    Win32.PT_TOUCH => "TOUCH",
+                    Win32.PT_MOUSE => "MOUSE",
+                    _ => $"TYPE({pointerType})"
+                };
+                LblPointerPenInfo.Text = $"WM_POINTER ({msgName}) • Type: {typeName}";
+                AppendTesterLog($"[WM_POINTER {msgName}] {typeName}");
+            }
+        }
+        catch { }
+    }
+
     public void RefreshAllUi()
     {
         _suppressUiEvents = true;
         try
         {
-            // General Settings controls
+            // Trigger configuration controls (Tab 1)
+            SelectComboByTag(CmbTriggerButton, _settings.TriggerButton.ToString());
+            SelectComboByTag(CmbTriggerGesture, _settings.TriggerGesture.ToString());
+            LblMappedFirstUsage.Text = Win32.FormatHidUsageName(_settings.FirstButtonHidUsage == 0 ? Win32.HID_USAGE_BARREL_SWITCH : _settings.FirstButtonHidUsage);
+
+            SldShortPressMax.Value = Math.Clamp(_settings.HoverShortPressMaxMs, 180, 800);
+            SldHoldTrigger.Value = Math.Clamp(_settings.HoldTriggerMs, 120, 600);
+            SldDoubleTap.Value = Math.Clamp(_settings.DoubleTapWindowMs, 200, 550);
+            SldSubDelay.Value = Math.Clamp(_settings.SubRingHoverDelayMs, 40, 260);
+
+            // General Settings controls (Tab 3)
             SldRingScale.Value = Math.Clamp(_settings.RingScale, 0.80, 1.35);
             SldRingOpacity.Value = Math.Clamp(_settings.RingOpacity, 0.75, 1.0);
             SldAnimSpeed.Value = Math.Clamp(_settings.AnimationSpeed, 0.60, 1.60);
             SldMagPull.Value = Math.Clamp(_settings.MagneticPullStrength, 0.0, 1.0);
-            SldDoubleTap.Value = Math.Clamp(_settings.DoubleTapWindowMs, 200, 550);
-            SldHoverArm.Value = Math.Clamp(_settings.HoverHoldArmWindowMs, 300, 800);
-            SldSubDelay.Value = Math.Clamp(_settings.SubRingHoverDelayMs, 40, 260);
+            SldHoverArm.Value = Math.Clamp(_settings.HoverHoldArmWindowMs, 280, 850);
             UpdateSliderLabels();
 
             ChkMagneticPull.IsChecked = _settings.MagneticPullEnabled;
@@ -138,11 +241,40 @@ public partial class MainWindow : Window
     public void RefreshOverviewStatus()
     {
         HookStatusText.Text = _inputHook.IsMouseHookActive
-            ? (_inputHook.IsHidPenActive ? "Hooks: Active (HID Pen + Mouse)" : "Hooks: Active (Mouse/Ink)")
+            ? (_inputHook.IsHidPenActive ? "Hooks: Active (HID Raw Pen + Mouse)" : "Hooks: Active (Mouse/Ink)")
             : "Hooks: Inactive";
         HookStatusText.Foreground = new SolidColorBrush(_inputHook.IsMouseHookActive
             ? Color.FromRgb(52, 211, 153)
             : Color.FromRgb(248, 113, 113));
+
+        string btnLabel = _settings.TriggerButton switch
+        {
+            StylusTriggerButton.FirstBarrelButton => $"First Barrel ({Win32.FormatHidUsageName(_settings.FirstButtonHidUsage)})",
+            StylusTriggerButton.BackEraserButton => "Back / Eraser Button",
+            StylusTriggerButton.BothButtons => "Both Barrel Buttons",
+            StylusTriggerButton.AnyBarrelButton => "Any Barrel Button",
+            _ => "First Barrel Button"
+        };
+        string gestureLabel = _settings.TriggerGesture switch
+        {
+            StylusTriggerGesture.HoverShortPress => "Hover Short Press",
+            StylusTriggerGesture.HoverHold => $"Hover Hold ({_settings.HoldTriggerMs} ms)",
+            StylusTriggerGesture.HoverDoubleTap => "Hover Double-Tap",
+            StylusTriggerGesture.DoubleRightClick => "Double Right-Click",
+            _ => "Hover Short Press"
+        };
+        TriggerSummaryText.Text = $"Trigger: {btnLabel}  •  {gestureLabel}";
+        TriggerHowToText.Text = _settings.TriggerGesture switch
+        {
+            StylusTriggerGesture.HoverShortPress =>
+                $"HP Pen Trigger: Hover above Xournal++ and short-press your {btnLabel} to pop open the Action Ring—your back button stays free as the eraser, and touching the screen cancels so writing & right-click stay 100% untouched.",
+            StylusTriggerGesture.HoverHold =>
+                $"HP Pen Trigger: Hover above Xournal++ and hold {btnLabel} for {_settings.HoldTriggerMs} ms to open the Action Ring. Touching the screen cancels immediately so writing & right-click stay unaffected.",
+            StylusTriggerGesture.HoverDoubleTap =>
+                $"HP Pen Trigger: Hover above Xournal++ and quickly double-tap {btnLabel} to open the Action Ring. Normal writing and single right-click stay untouched.",
+            _ =>
+                $"Trigger Mode: Quick double right-click (or hover double-tap & hold {btnLabel} + touch screen), plus Ctrl+Alt+Space fallback."
+        };
 
         var st = _bridge.LastState;
         BridgeStatusText.Text = st.BridgeResponded
@@ -175,8 +307,8 @@ public partial class MainWindow : Window
                 : $"Detected separate touchscreen ({_scrollLock.DetectedTouchScreenId}). Wheel/trackpad lock works immediately; click below for optional one-time Windows UAC setup to mute finger touch completely while writing.";
         }
 
-        StartupSummaryText.Text = StartupManager.IsEnabled() ? "Windows Startup: Enabled" : "Windows Startup: Disabled";
-        TriggerStatsText.Text = $"Triggers: {_triggerCount} • Actions: {_bridge.TotalActionsExecuted}";
+        string startupState = StartupManager.IsEnabled() ? "Enabled" : "Disabled";
+        TriggerStatsText.Text = $"Triggers: {_triggerCount} • Actions: {_bridge.TotalActionsExecuted}  |  Startup: {startupState}";
     }
 
     private void UpdateSliderLabels()
@@ -185,19 +317,244 @@ public partial class MainWindow : Window
         LblRingOpacity.Text = $"{(int)Math.Round(SldRingOpacity.Value * 100)}%";
         LblAnimSpeed.Text = $"{SldAnimSpeed.Value:0.00}x";
         LblMagPull.Text = $"{(int)Math.Round(SldMagPull.Value * 100)}%";
+        LblShortPressMax.Text = $"{(int)SldShortPressMax.Value} ms";
+        LblHoldTrigger.Text = $"{(int)SldHoldTrigger.Value} ms";
         LblDoubleTap.Text = $"{(int)SldDoubleTap.Value} ms";
         LblHoverArm.Text = $"{(int)SldHoverArm.Value} ms";
         LblSubDelay.Text = $"{(int)SldSubDelay.Value} ms";
     }
 
     // =========================================================================
-    // Visual Ring & Sub-Menu Editor Logic
+    // Live Stylus Button Tester & Trigger Rework (Tab 1)
+    // =========================================================================
+    private void MainTabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressUiEvents || MainTabs is null) return;
+        if (!ReferenceEquals(e.Source, MainTabs)) return;
+
+        if (MainTabs.SelectedIndex != 1)
+        {
+            StopLiveTesterCapture();
+        }
+    }
+
+    private void TriggerConfig_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressUiEvents || _settings is null || CmbTriggerButton is null || CmbTriggerGesture is null) return;
+
+        if (CmbTriggerButton.SelectedItem is ComboBoxItem bi && bi.Tag is string bTag &&
+            Enum.TryParse<StylusTriggerButton>(bTag, out var btn))
+        {
+            _settings.TriggerButton = btn;
+        }
+
+        if (CmbTriggerGesture.SelectedItem is ComboBoxItem gi && gi.Tag is string gTag &&
+            Enum.TryParse<StylusTriggerGesture>(gTag, out var gest))
+        {
+            _settings.TriggerGesture = gest;
+        }
+
+        _settings.Save();
+        _inputHook.ApplySettings();
+        SettingsChanged?.Invoke();
+        RefreshOverviewStatus();
+    }
+
+    private void ToggleLiveCapture_Click(object sender, RoutedEventArgs e)
+    {
+        if (_inputHook.LiveTesterCaptureActive && !_autoDetectingFirstButton)
+        {
+            StopLiveTesterCapture();
+        }
+        else
+        {
+            _autoDetectingFirstButton = false;
+            _inputHook.LiveTesterCaptureActive = true;
+            UpdateLiveCaptureButtons();
+            AppendTesterLog("[TEST MODE ON] Ring triggers paused safely while you inspect your HP stylus buttons.");
+        }
+    }
+
+    private void AutoDetectFirstButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_autoDetectingFirstButton)
+        {
+            StopLiveTesterCapture();
+            TxtAutoDetectHint.Text = "Auto-detect cancelled. Your current First Button HID mapping was kept.";
+            return;
+        }
+
+        _autoDetectingFirstButton = true;
+        _inputHook.LiveTesterCaptureActive = true;
+        UpdateLiveCaptureButtons();
+        TxtAutoDetectHint.Text = "Listening now... Hover your HP stylus over the screen and press ONLY your first (front/lower) barrel button!";
+        TxtAutoDetectHint.Foreground = PillActiveFg;
+        AppendTesterLog("[AUTO-DETECT] Waiting for next pen barrel button press...");
+    }
+
+    private void ResetFirstUsage_Click(object sender, RoutedEventArgs e)
+    {
+        _autoDetectingFirstButton = false;
+        _settings.FirstButtonHidUsage = Win32.HID_USAGE_BARREL_SWITCH;
+        _settings.Save();
+        _inputHook.ApplySettings();
+        LblMappedFirstUsage.Text = Win32.FormatHidUsageName(_settings.FirstButtonHidUsage);
+        TxtAutoDetectHint.Text = "Reset First Button HID usage back to default Barrel 1 (0x44).";
+        TxtAutoDetectHint.Foreground = PillIdleFg;
+        UpdateLiveCaptureButtons();
+        RefreshOverviewStatus();
+    }
+
+    private void ClearTesterLog_Click(object sender, RoutedEventArgs e)
+    {
+        LstTesterLog.Items.Clear();
+        _lastLoggedHidMask = -1;
+        _lastLoggedPenFlags = uint.MaxValue;
+    }
+
+    private void StopLiveTesterCapture()
+    {
+        _autoDetectingFirstButton = false;
+        if (_inputHook is not null)
+        {
+            _inputHook.LiveTesterCaptureActive = false;
+            _inputHook.ResetState();
+        }
+        UpdateLiveCaptureButtons();
+    }
+
+    private void UpdateLiveCaptureButtons()
+    {
+        if (BtnToggleLiveCapture is null || BtnAutoDetectFirst is null) return;
+
+        bool active = _inputHook.LiveTesterCaptureActive;
+        BtnToggleLiveCapture.Content = active && !_autoDetectingFirstButton
+            ? "Stop Safe Test Mode"
+            : "Start Safe Test Mode";
+
+        BtnAutoDetectFirst.Content = _autoDetectingFirstButton
+            ? "Listening... (Click to Cancel)"
+            : "Auto-Detect First Button";
+    }
+
+    private void OnLiveHidPenSnapshot(HidPenSnapshot snap)
+    {
+        if (!IsVisible || MainTabs.SelectedIndex != 1)
+            return;
+
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!IsVisible || MainTabs.SelectedIndex != 1) return;
+
+            SetHidPill(PillInRange, TxtPillInRange, snap.InRange, warn: false);
+            SetHidPill(PillTip, TxtPillTip, snap.TipDown, warn: true);
+            SetHidPill(PillBarrel1, TxtPillBarrel1, snap.Barrel1Down, warn: false);
+            SetHidPill(PillBarrel2, TxtPillBarrel2, snap.Barrel2Down, warn: false);
+            SetHidPill(PillEraser, TxtPillEraser, snap.EraserDown, warn: true);
+            SetHidPill(PillInvert, TxtPillInvert, snap.InvertDown, warn: true);
+
+            string usagesText = snap.ActiveUsages is { Length: > 0 }
+                ? string.Join(", ", snap.ActiveUsages.Select(Win32.FormatHidUsageName))
+                : "None (Pen out of hover range)";
+            LblLiveHidUsages.Text = $"HID Raw Input: {usagesText}";
+
+            bool matchesTrigger = _inputHook.TriggerEngine.EvaluateTargetButtonDown(in snap);
+            LblTriggerMatchStatus.Text = matchesTrigger ? "Trigger Match: ACTIVE" : "Trigger Match: Idle";
+            LblTriggerMatchStatus.Foreground = matchesTrigger ? PillActiveFg : PillIdleFg;
+
+            // Handle 1-click Auto-Detect First Button
+            if (_autoDetectingFirstButton && snap.InRange && snap.ActiveUsages is { Length: > 0 })
+            {
+                ushort detected = 0;
+                foreach (ushort u in snap.ActiveUsages)
+                {
+                    if (u != Win32.HID_USAGE_IN_RANGE && u != Win32.HID_USAGE_TIP_SWITCH)
+                    {
+                        detected = u;
+                        break;
+                    }
+                }
+
+                if (detected != 0)
+                {
+                    _autoDetectingFirstButton = false;
+                    _inputHook.LiveTesterCaptureActive = false;
+                    _inputHook.ResetState();
+                    _settings.FirstButtonHidUsage = detected;
+                    _settings.TriggerButton = StylusTriggerButton.FirstBarrelButton;
+                    _settings.Save();
+                    _inputHook.ApplySettings();
+
+                    _suppressUiEvents = true;
+                    SelectComboByTag(CmbTriggerButton, StylusTriggerButton.FirstBarrelButton.ToString());
+                    _suppressUiEvents = false;
+
+                    string name = Win32.FormatHidUsageName(detected);
+                    LblMappedFirstUsage.Text = name;
+                    TxtAutoDetectHint.Text = $"Detected & saved First Button as {name}! Hover & short-press it in Xournal++ to open the ring.";
+                    TxtAutoDetectHint.Foreground = PillActiveFg;
+                    UpdateLiveCaptureButtons();
+                    RefreshOverviewStatus();
+                    AppendTesterLog($"[AUTO-DETECTED] Mapped First Button → {name} (saved & active immediately)");
+                }
+            }
+
+            // Log ONLY state transitions so 200Hz hover packets never spam the event feed
+            int mask = (snap.InRange ? 1 : 0)
+                     | (snap.TipDown ? 2 : 0)
+                     | (snap.Barrel1Down ? 4 : 0)
+                     | (snap.Barrel2Down ? 8 : 0)
+                     | (snap.EraserDown ? 16 : 0)
+                     | (snap.InvertDown ? 32 : 0);
+            if (mask != _lastLoggedHidMask)
+            {
+                _lastLoggedHidMask = mask;
+                AppendTesterLog($"[HID Pen] {usagesText}{(matchesTrigger ? "  ★ TRIGGER MATCH" : "")}");
+            }
+        });
+    }
+
+    private void OnLiveMouseEvent(string summary)
+    {
+        if (!IsVisible || MainTabs.SelectedIndex != 1) return;
+        Dispatcher.BeginInvoke(() => AppendTesterLog($"[Mouse Hook] {summary}"));
+    }
+
+    private static void SetHidPill(Border border, TextBlock label, bool active, bool warn)
+    {
+        if (active)
+        {
+            border.Background = warn ? PillWarnBg : PillActiveBg;
+            border.BorderBrush = warn ? PillWarnBorder : PillActiveBorder;
+            label.Foreground = warn ? PillWarnFg : PillActiveFg;
+        }
+        else
+        {
+            border.Background = PillIdleBg;
+            border.BorderBrush = PillIdleBorder;
+            label.Foreground = PillIdleFg;
+        }
+    }
+
+    private void AppendTesterLog(string line)
+    {
+        string stamped = $"{DateTime.Now:HH:mm:ss.fff}  {line}";
+        LstTesterLog.Items.Insert(0, stamped);
+        while (LstTesterLog.Items.Count > 80)
+        {
+            LstTesterLog.Items.RemoveAt(LstTesterLog.Items.Count - 1);
+        }
+    }
+
+    // =========================================================================
+    // Visual Ring & Sub-Menu Editor Logic (Tab 2)
     // =========================================================================
     private void InitializeEditorDropdowns()
     {
         var actionKindItems = new (RingActionKind Kind, string Label)[]
         {
             (RingActionKind.XournalCommand, "Xournal++ Action"),
+            (RingActionKind.OpenUrlOrApp, "Open URL / App (e.g. Gemini)"),
             (RingActionKind.CustomShortcut, "Custom Keyboard Shortcut"),
             (RingActionKind.ToggleScrollZoomLock, "Toggle Scroll & Zoom Lock"),
             (RingActionKind.OpenCompactKeyboard, "Open Compact Touch Keyboard"),
@@ -278,6 +635,8 @@ public partial class MainWindow : Window
             TxtMainSubLabel.Text = item.SubLabel ?? "";
             TxtMainAccent.Text = item.AccentHex;
             TxtMainShortcut.Text = item.DirectAction.Shortcut;
+            TxtMainUrlOrApp.Text = item.DirectAction.UrlOrApp;
+            TxtMainWindowMatch.Text = item.DirectAction.WindowMatch;
 
             SelectComboByTag(CmbMainActionKind, item.DirectAction.Kind);
             SelectComboByTag(CmbMainIcon, item.IconKey);
@@ -314,6 +673,8 @@ public partial class MainWindow : Window
             PanelSubInspector.IsEnabled = false;
             TxtSubLabel.Text = "";
             TxtSubShortcut.Text = "";
+            TxtSubUrlOrApp.Text = "";
+            TxtSubWindowMatch.Text = "";
             TxtSubSwatch.Text = "";
             TxtSubBadge.Text = "";
             TxtSubSizeDot.Text = "";
@@ -342,6 +703,8 @@ public partial class MainWindow : Window
             PanelSubInspector.IsEnabled = true;
             TxtSubLabel.Text = sub.Label;
             TxtSubShortcut.Text = sub.Action.Shortcut;
+            TxtSubUrlOrApp.Text = sub.Action.UrlOrApp;
+            TxtSubWindowMatch.Text = sub.Action.WindowMatch;
             TxtSubSwatch.Text = sub.SwatchHex ?? "";
             TxtSubBadge.Text = sub.BadgeText ?? "";
             TxtSubSizeDot.Text = sub.SizeDotDiameter > 0 ? sub.SizeDotDiameter.ToString("0.#") : "";
@@ -365,6 +728,8 @@ public partial class MainWindow : Window
         m.SubLabel = TxtMainSubLabel.Text.Trim();
         m.AccentHex = string.IsNullOrWhiteSpace(TxtMainAccent.Text) ? "#00C8A8" : TxtMainAccent.Text.Trim();
         m.DirectAction.Shortcut = TxtMainShortcut.Text.Trim();
+        m.DirectAction.UrlOrApp = TxtMainUrlOrApp.Text.Trim();
+        m.DirectAction.WindowMatch = TxtMainWindowMatch.Text.Trim();
         if (CmbMainIcon.SelectedItem is ComboBoxItem ic && ic.Tag is string key)
             m.IconKey = key;
 
@@ -404,6 +769,8 @@ public partial class MainWindow : Window
         var s = SelectedSub;
         s.Label = string.IsNullOrWhiteSpace(TxtSubLabel.Text) ? "Sub Action" : TxtSubLabel.Text.Trim();
         s.Action.Shortcut = TxtSubShortcut.Text.Trim();
+        s.Action.UrlOrApp = TxtSubUrlOrApp.Text.Trim();
+        s.Action.WindowMatch = TxtSubWindowMatch.Text.Trim();
         s.SwatchHex = string.IsNullOrWhiteSpace(TxtSubSwatch.Text) ? null : TxtSubSwatch.Text.Trim();
         s.BadgeText = string.IsNullOrWhiteSpace(TxtSubBadge.Text) ? null : TxtSubBadge.Text.Trim();
         s.SizeDotDiameter = double.TryParse(TxtSubSizeDot.Text, out double d) && d > 0 ? Math.Clamp(d, 4, 24) : 0;
@@ -445,6 +812,8 @@ public partial class MainWindow : Window
             ? Visibility.Visible : Visibility.Collapsed;
         PanelMainShortcut.Visibility = kind == RingActionKind.CustomShortcut
             ? Visibility.Visible : Visibility.Collapsed;
+        PanelMainUrlOrApp.Visibility = kind == RingActionKind.OpenUrlOrApp
+            ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void UpdateSubActionVisibility(RingActionKind kind)
@@ -452,6 +821,8 @@ public partial class MainWindow : Window
         PanelSubXournalPreset.Visibility = kind is RingActionKind.XournalCommand or RingActionKind.TextToolWithOptionalKeyboard
             ? Visibility.Visible : Visibility.Collapsed;
         PanelSubShortcut.Visibility = kind == RingActionKind.CustomShortcut
+            ? Visibility.Visible : Visibility.Collapsed;
+        PanelSubUrlOrApp.Visibility = kind == RingActionKind.OpenUrlOrApp
             ? Visibility.Visible : Visibility.Collapsed;
     }
 
@@ -566,7 +937,7 @@ public partial class MainWindow : Window
     private void ResetLayout_Click(object sender, RoutedEventArgs e)
     {
         var res = MessageBox.Show(
-            "Reset all slices and sub-menus back to the default Xournal++ Action Ring?",
+            "Reset all slices and sub-menus back to the default TatchiPen Ringu layout (including Gemini)?",
             AppPaths.AppDisplayName,
             MessageBoxButton.YesNo,
             MessageBoxImage.Question);
@@ -575,7 +946,7 @@ public partial class MainWindow : Window
         _workingLayout = RingLayoutStore.ResetToDefaults();
         LayoutSaved?.Invoke(_workingLayout.Select(i => i.Clone()).ToList());
         PopulateMainSlicesList(0);
-        EditorStatusText.Text = "Restored default Xournal++ Action Ring layout.";
+        EditorStatusText.Text = "Restored default TatchiPen Ringu layout.";
     }
 
     private void CaptureMainShortcut_Click(object sender, RoutedEventArgs e)
@@ -636,26 +1007,28 @@ public partial class MainWindow : Window
         EditorPreviewCanvas.Children.Clear();
         double cx = EditorPreviewCanvas.Width / 2.0;
         double cy = EditorPreviewCanvas.Height / 2.0;
-        double r = 78.0;
+        double r = 79.0;
         double bSize = 30.0;
 
-        var track = new Ellipse
+        // Subtle frosted donut backdrop matching live Action Ring
+        var donut = new CombinedGeometry(
+            GeometryCombineMode.Exclude,
+            new EllipseGeometry(new Point(cx, cy), r + 21, r + 21),
+            new EllipseGeometry(new Point(cx, cy), r - 20, r - 20));
+        EditorPreviewCanvas.Children.Add(new Path
         {
-            Width = r * 2,
-            Height = r * 2,
-            Stroke = new SolidColorBrush(Color.FromArgb(40, 255, 255, 255)),
+            Data = donut,
+            Fill = new SolidColorBrush(Color.FromArgb(180, 22, 27, 37)),
+            Stroke = new SolidColorBrush(Color.FromArgb(42, 255, 255, 255)),
             StrokeThickness = 1
-        };
-        Canvas.SetLeft(track, cx - r);
-        Canvas.SetTop(track, cy - r);
-        EditorPreviewCanvas.Children.Add(track);
+        });
 
         var center = new Ellipse
         {
             Width = 22,
             Height = 22,
-            Fill = new SolidColorBrush(Color.FromRgb(26, 31, 42)),
-            Stroke = new SolidColorBrush(Color.FromArgb(70, 255, 255, 255)),
+            Fill = new SolidColorBrush(Color.FromRgb(24, 29, 40)),
+            Stroke = new SolidColorBrush(Color.FromArgb(72, 255, 255, 255)),
             StrokeThickness = 1
         };
         Canvas.SetLeft(center, cx - 11);
@@ -669,6 +1042,20 @@ public partial class MainWindow : Window
             var pt = RingGeometry.GetMainSlotCenter(cx, cy, i, _workingLayout.Count, r);
             bool selected = i == selIdx;
             var accent = ParseHex(item.AccentHex, Color.FromRgb(0, 200, 168));
+            bool isGemini = string.Equals(item.IconKey, "gemini", StringComparison.OrdinalIgnoreCase);
+
+            var iconPath = new Path
+            {
+                Data = Geometry.Parse(item.ResolveIconPath()),
+                Stroke = isGemini ? new SolidColorBrush(accent) : Brushes.White,
+                Fill = isGemini ? new SolidColorBrush(accent) : Brushes.Transparent,
+                StrokeThickness = isGemini ? 0.6 : 1.7,
+                Width = 14,
+                Height = 14,
+                Stretch = Stretch.Uniform,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
 
             int captureIndex = i;
             var bubble = new Border
@@ -676,22 +1063,12 @@ public partial class MainWindow : Window
                 Width = bSize,
                 Height = bSize,
                 CornerRadius = new CornerRadius(bSize / 2.0),
-                Background = new SolidColorBrush(selected ? Color.FromRgb(42, 54, 72) : Color.FromRgb(30, 35, 46)),
-                BorderBrush = new SolidColorBrush(selected ? accent : Color.FromArgb(75, 255, 255, 255)),
+                Background = new SolidColorBrush(selected ? Color.FromRgb(42, 54, 72) : Color.FromRgb(30, 36, 48)),
+                BorderBrush = new SolidColorBrush(selected ? accent : Color.FromArgb(72, 255, 255, 255)),
                 BorderThickness = new Thickness(selected ? 2.2 : 1.0),
                 Cursor = Cursors.Hand,
                 ToolTip = $"{item.Label} ({item.SubItems.Count} sub-items)",
-                Child = new Path
-                {
-                    Data = Geometry.Parse(item.ResolveIconPath()),
-                    Stroke = Brushes.White,
-                    StrokeThickness = 1.8,
-                    Width = 14,
-                    Height = 14,
-                    Stretch = Stretch.Uniform,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center
-                }
+                Child = iconPath
             };
             bubble.MouseLeftButtonDown += (_, _) => MainSlicesList.SelectedIndex = captureIndex;
             Canvas.SetLeft(bubble, pt.X - bSize / 2.0);
@@ -701,15 +1078,17 @@ public partial class MainWindow : Window
     }
 
     // =========================================================================
-    // General Settings & Per-App Activation
+    // General Settings & Per-App Activation (Tab 3)
     // =========================================================================
     private void SliderSetting_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
-        if (_suppressUiEvents || _settings is null || SldSubDelay is null) return;
+        if (_suppressUiEvents || _settings is null || SldSubDelay is null || SldHoverArm is null || SldShortPressMax is null) return;
         _settings.RingScale = Math.Round(SldRingScale.Value, 2);
         _settings.RingOpacity = Math.Round(SldRingOpacity.Value, 2);
         _settings.AnimationSpeed = Math.Round(SldAnimSpeed.Value, 2);
         _settings.MagneticPullStrength = Math.Round(SldMagPull.Value, 2);
+        _settings.HoverShortPressMaxMs = (int)Math.Round(SldShortPressMax.Value);
+        _settings.HoldTriggerMs = (int)Math.Round(SldHoldTrigger.Value);
         _settings.DoubleTapWindowMs = (int)Math.Round(SldDoubleTap.Value);
         _settings.HoverHoldArmWindowMs = (int)Math.Round(SldHoverArm.Value);
         _settings.SubRingHoverDelayMs = (int)Math.Round(SldSubDelay.Value);
@@ -717,11 +1096,12 @@ public partial class MainWindow : Window
         _settings.Save();
         _inputHook.ApplySettings();
         SettingsChanged?.Invoke();
+        RefreshOverviewStatus();
     }
 
     private void SettingCheckChanged(object sender, RoutedEventArgs e)
     {
-        if (_suppressUiEvents || _settings is null || ChkAutoCheckUpdates is null) return;
+        if (_suppressUiEvents || _settings is null || ChkAutoCheckUpdates is null || ChkFallbackHotkey is null) return;
         _settings.MagneticPullEnabled = ChkMagneticPull.IsChecked == true;
         _settings.ShowTooltips = ChkShowTooltips.IsChecked == true;
         _settings.ReducedMotion = ChkReducedMotion.IsChecked == true;
@@ -832,6 +1212,7 @@ public partial class MainWindow : Window
 
     protected override void OnClosing(CancelEventArgs e)
     {
+        StopLiveTesterCapture();
         if (!_allowRealClose)
         {
             e.Cancel = true;
@@ -841,8 +1222,18 @@ public partial class MainWindow : Window
         base.OnClosing(e);
     }
 
+    protected override void OnClosed(EventArgs e)
+    {
+        StopLiveTesterCapture();
+        try { _inputHook.LivePenSnapshotReceived -= OnLiveHidPenSnapshot; } catch { }
+        try { _inputHook.LiveMouseEventReceived -= OnLiveMouseEvent; } catch { }
+        try { _hwndSource?.RemoveHook(WndProc); } catch { }
+        base.OnClosed(e);
+    }
+
     private void TestRing_Click(object sender, RoutedEventArgs e) => TestRingRequested?.Invoke();
-    private void GoToEditor_Click(object sender, RoutedEventArgs e) => SelectTab(1);
+    private void GoToTester_Click(object sender, RoutedEventArgs e) => SelectTab(1);
+    private void GoToEditor_Click(object sender, RoutedEventArgs e) => SelectTab(2);
 
     private async void ToggleScrollLock_Click(object sender, RoutedEventArgs e)
     {

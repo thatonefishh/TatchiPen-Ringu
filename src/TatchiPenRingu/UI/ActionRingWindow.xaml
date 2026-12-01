@@ -15,7 +15,7 @@
         Stylus.IsFlicksEnabled="False"
         Stylus.IsTapFeedbackEnabled="False"
         Stylus.IsTouchFeedbackEnabled="False">
-    <!-- Full-monitor nearly-invisible click-catcher (#01000000) prevents any accidental canvas tap-through -->
+    <!-- Full-monitor invisible click-catcher (#01000000) prevents any accidental canvas tap-through -->
     <Grid x:Name="RootBackdrop"
           Background="#01000000"
           MouseLeftButtonDown="RootBackdrop_MouseLeftButtonDown"
@@ -23,24 +23,26 @@
           MouseRightButtonDown="RootBackdrop_MouseRightButtonDown"
           MouseMove="RootBackdrop_MouseMove">
         <Canvas x:Name="RingCanvas" ClipToBounds="False">
-            <!-- Main ring layer -->
+            <!-- Main ring layer (purely visual; immutable logical anchor hit-testing) -->
             <Canvas x:Name="MainRingLayer" ClipToBounds="False" IsHitTestVisible="False" />
-            <!-- Sub-ring layer above main ring track (purely visual; all hit-testing uses immutable logical anchors) -->
+            <!-- Collapsing/exiting sub-ring layer for smooth fan-in dismissal -->
+            <Canvas x:Name="ExitingSubRingLayer" ClipToBounds="False" IsHitTestVisible="False" />
+            <!-- Active sub-ring layer above main ring track -->
             <Canvas x:Name="SubRingLayer" ClipToBounds="False" IsHitTestVisible="False" />
-            <!-- Clean floating pill tooltip (no neon glow) -->
+            <!-- Crisp high-contrast floating pill tooltip (no glow) -->
             <Border x:Name="TooltipPill"
                     Visibility="Collapsed"
                     IsHitTestVisible="False"
-                    CornerRadius="13"
-                    Padding="13,6"
-                    Background="#F0161920"
-                    BorderBrush="#3CFFFFFF"
+                    CornerRadius="14"
+                    Padding="14,6"
+                    Background="#F512161F"
+                    BorderBrush="#38FFFFFF"
                     BorderThickness="1">
                 <Border.Effect>
-                    <DropShadowEffect BlurRadius="10" ShadowDepth="2" Opacity="0.34" Color="#000000" />
+                    <DropShadowEffect BlurRadius="10" ShadowDepth="2" Opacity="0.30" Color="#000000" />
                 </Border.Effect>
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                    <Ellipse x:Name="TooltipAccentDot" Width="8" Height="8" Margin="0,0,7,0" Fill="#00C8A8" />
+                    <Ellipse x:Name="TooltipAccentDot" Width="7.5" Height="7.5" Margin="0,0,8,0" Fill="#00C8A8" />
                     <TextBlock x:Name="TooltipPrimary"
                                Foreground="#F8FAFC"
                                FontFamily="Segoe UI Variable Text, Segoe UI"
@@ -51,7 +53,7 @@
                                Foreground="#94A3B8"
                                FontFamily="Segoe UI Variable Text, Segoe UI"
                                FontSize="11"
-                               Margin="7,0,0,0"
+                               Margin="8,0,0,0"
                                VerticalAlignment="Center" />
                 </StackPanel>
             </Border>

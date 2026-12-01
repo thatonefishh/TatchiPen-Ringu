@@ -15,9 +15,10 @@ using TatchiPenRingu.Services;
 namespace TatchiPenRingu.UI;
 
 /// <summary>
-/// Logitech MX Master 4-inspired floating radial Action Ring with 60fps+ elastic spring open/close,
-/// smooth hover scaling, subtle stylus magnetic pull, and fluid sub-menu fan-out.
-/// Zero neon glow, zero trail/beam, and 100% immutable anchor-based hit-testing so motion never shifts click targets.
+/// Logitech Actions Ring-inspired floating dark frosted-glass radial overlay.
+/// Features 60fps+ elastic spring open/close, smooth hover scaling with subtle stylus magnetic pull,
+/// fluid sub-menu fan-out AND collapse animations, smart edge-flipping sub-menus, zero neon glow/trails,
+/// and 100% immutable anchor-based hit-testing.
 /// </summary>
 public partial class ActionRingWindow : Window
 {
@@ -26,6 +27,7 @@ public partial class ActionRingWindow : Window
     private readonly DispatcherTimer _subRingHoverTimer;
     private readonly List<MainBubbleNode> _mainNodes = [];
     private readonly List<SubBubbleNode> _subNodes = [];
+    private readonly List<SubBubbleNode> _exitingSubNodes = [];
     private readonly Stopwatch _frameClock = new();
 
     private Border? _centerHub;
@@ -36,7 +38,7 @@ public partial class ActionRingWindow : Window
     private Spring1D _centerPullYSpring = new(0);
 
     private ScaleTransform _ringRootScale = new(1, 1);
-    private Spring1D _ringOpenSpring = new(0.65);
+    private Spring1D _ringOpenSpring = new(0.62);
     private Spring1D _ringOpacitySpring = new(0.0);
 
     private double _centerX;
@@ -101,7 +103,7 @@ public partial class ActionRingWindow : Window
         public required double DelaySeconds;
         public double AgeSeconds;
         public Spring1D FanSpring = new(0.0);
-        public Spring1D ScaleSpring = new(0.55);
+        public Spring1D ScaleSpring = new(0.50);
         public Spring1D PullXSpring = new(0.0);
         public Spring1D PullYSpring = new(0.0);
     }
@@ -125,10 +127,7 @@ public partial class ActionRingWindow : Window
         SourceInitialized += OnSourceInitialized;
     }
 
-    public void UpdateItems(List<RingMainItem> items)
-    {
-        _items = items;
-    }
+    public void UpdateItems(List<RingMainItem> items) => _items = items;
 
     private void OnSourceInitialized(object? sender, EventArgs e)
     {
@@ -163,7 +162,7 @@ public partial class ActionRingWindow : Window
         _currentHit = new(RingHitTester.HitKind.None, -1);
         _pointerDownOnOverlay = false;
         _subRingHoverTimer.Stop();
-        _subRingHoverTimer.Interval = TimeSpan.FromMilliseconds(Math.Clamp(_settings.SubRingHoverDelayMs, 40, 280));
+        _subRingHoverTimer.Interval = TimeSpan.FromMilliseconds(Math.Clamp(_settings.SubRingHoverDelayMs, 40, 260));
 
         RootBackdrop.IsHitTestVisible = true;
 
@@ -200,7 +199,7 @@ public partial class ActionRingWindow : Window
         }
         else
         {
-            _ringOpenSpring = new Spring1D(0.62) { Velocity = 2.6 };
+            _ringOpenSpring = new Spring1D(0.60) { Velocity = 2.8 };
             _ringOpacitySpring = new Spring1D(0.0);
             ApplyRingRootTransform();
         }
@@ -217,7 +216,7 @@ public partial class ActionRingWindow : Window
         _subRingHoverTimer.Stop();
         _pendingSubParentIndex = -1;
         TooltipPill.Visibility = Visibility.Collapsed;
-        RootBackdrop.IsHitTestVisible = false; // Immediately release pointer to canvas beneath!
+        RootBackdrop.IsHitTestVisible = false;
 
         if (immediate || _settings.ReducedMotion)
         {
@@ -240,14 +239,13 @@ public partial class ActionRingWindow : Window
         _pointerDownOnOverlay = false;
         StopRenderLoop();
         SubRingLayer.Children.Clear();
+        ExitingSubRingLayer.Children.Clear();
         _subNodes.Clear();
+        _exitingSubNodes.Clear();
         Hide();
         RingDismissed?.Invoke(reason);
     }
 
-    /// <summary>
-    /// Helper for automated visual rendering / inspection tests.
-    /// </summary>
     public void ForceOpenSubRingForPreview(int parentIndex)
     {
         if (parentIndex >= 0 && parentIndex < _mainNodes.Count)
@@ -271,21 +269,24 @@ public partial class ActionRingWindow : Window
     {
         MainRingLayer.Children.Clear();
         SubRingLayer.Children.Clear();
+        ExitingSubRingLayer.Children.Clear();
         _mainNodes.Clear();
         _subNodes.Clear();
+        _exitingSubNodes.Clear();
         TooltipPill.Visibility = Visibility.Collapsed;
 
         _ringRootScale = new ScaleTransform(1, 1, _centerX, _centerY);
         MainRingLayer.RenderTransform = _ringRootScale;
         SubRingLayer.RenderTransform = _ringRootScale;
+        ExitingSubRingLayer.RenderTransform = _ringRootScale;
 
         double ringRadius = RingGeometry.MainRingRadius * scale;
         double bubbleSize = RingGeometry.MainBubbleSize * scale;
         double hubSize = RingGeometry.CenterHubSize * scale;
 
-        // Clean MX Master 4 frosted donut halo track (crystal-clear transparent center, zero fog, zero neon glow)
-        double outerR = ringRadius + bubbleSize * 0.64;
-        double innerR = ringRadius - bubbleSize * 0.58;
+        // Refined Logitech Actions Ring frosted dark-glass donut track (crystal-clear center, zero fog/glow)
+        double outerR = ringRadius + bubbleSize * 0.66;
+        double innerR = ringRadius - bubbleSize * 0.60;
         var donutGeometry = new CombinedGeometry(
             GeometryCombineMode.Exclude,
             new EllipseGeometry(new Point(_centerX, _centerY), outerR, outerR),
@@ -294,12 +295,24 @@ public partial class ActionRingWindow : Window
         var halo = new Path
         {
             Data = donutGeometry,
-            Fill = new SolidColorBrush(Color.FromArgb(196, 22, 26, 35)),
-            Stroke = new SolidColorBrush(Color.FromArgb(42, 255, 255, 255)),
+            Fill = new SolidColorBrush(Color.FromArgb(222, 18, 22, 30)),
+            Stroke = new SolidColorBrush(Color.FromArgb(46, 255, 255, 255)),
             StrokeThickness = 1.0,
-            Effect = new DropShadowEffect { BlurRadius = 14, ShadowDepth = 3, Opacity = 0.28, Color = Colors.Black }
+            Effect = new DropShadowEffect { BlurRadius = 16, ShadowDepth = 3, Opacity = 0.28, Color = Colors.Black }
         };
         MainRingLayer.Children.Add(halo);
+
+        // Crisp subtle inner hairline accent ring
+        var innerRim = new Ellipse
+        {
+            Width = innerR * 2.0,
+            Height = innerR * 2.0,
+            Stroke = new SolidColorBrush(Color.FromArgb(28, 255, 255, 255)),
+            StrokeThickness = 1.0
+        };
+        Canvas.SetLeft(innerRim, _centerX - innerR);
+        Canvas.SetTop(innerRim, _centerY - innerR);
+        MainRingLayer.Children.Add(innerRim);
 
         // Central Close '×' hub
         _centerHubScale = new ScaleTransform(1, 1);
@@ -317,7 +330,7 @@ public partial class ActionRingWindow : Window
             Width = hubSize,
             Height = hubSize,
             CornerRadius = new CornerRadius(hubSize / 2.0),
-            Background = new SolidColorBrush(Color.FromArgb(240, 26, 30, 39)),
+            Background = new SolidColorBrush(Color.FromArgb(245, 24, 28, 38)),
             BorderBrush = new SolidColorBrush(Color.FromArgb(72, 255, 255, 255)),
             BorderThickness = new Thickness(1.2),
             RenderTransformOrigin = new Point(0.5, 0.5),
@@ -326,12 +339,12 @@ public partial class ActionRingWindow : Window
             Child = new Path
             {
                 Data = Geometry.Parse("M6 6 L18 18 M18 6 L6 18"),
-                Stroke = new SolidColorBrush(Color.FromRgb(226, 232, 240)),
+                Stroke = new SolidColorBrush(Color.FromRgb(230, 236, 245)),
                 StrokeThickness = 2.0,
                 StrokeStartLineCap = PenLineCap.Round,
                 StrokeEndLineCap = PenLineCap.Round,
-                Width = 17 * scale,
-                Height = 17 * scale,
+                Width = 16 * scale,
+                Height = 16 * scale,
                 Stretch = Stretch.Uniform,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
@@ -341,7 +354,7 @@ public partial class ActionRingWindow : Window
         Canvas.SetTop(_centerHub, _centerY - hubSize / 2.0);
         MainRingLayer.Children.Add(_centerHub);
 
-        // Main circular floating bubbles (strictly neutral shadow, zero glow)
+        // Main circular floating bubbles
         for (int i = 0; i < _items.Count; i++)
         {
             var item = _items[i];
@@ -365,25 +378,30 @@ public partial class ActionRingWindow : Window
             ? IconLibrary.GetPath(_scrollZoomLocked ? "lock_closed" : "lock_open")
             : item.ResolveIconPath();
 
+        bool isGeminiIcon = string.Equals(item.IconKey, "gemini", StringComparison.OrdinalIgnoreCase);
+
         var iconStroke = isScrollLocked
             ? Color.FromRgb(254, 240, 138)
-            : Color.FromRgb(236, 241, 248);
+            : (isGeminiIcon ? Color.FromRgb(147, 197, 253) : Color.FromRgb(238, 242, 248));
 
-        var grid = new Grid();
-        grid.Children.Add(new Path
+        var iconVisual = new Path
         {
             Data = Geometry.Parse(iconPath),
             Stroke = new SolidColorBrush(iconStroke),
-            StrokeThickness = 1.9,
+            Fill = isGeminiIcon ? new SolidColorBrush(Color.FromArgb(215, 110, 156, 255)) : Brushes.Transparent,
+            StrokeThickness = isGeminiIcon ? 1.4 : 1.85,
             StrokeStartLineCap = PenLineCap.Round,
             StrokeEndLineCap = PenLineCap.Round,
             StrokeLineJoin = PenLineJoin.Round,
-            Width = 22 * scale,
-            Height = 22 * scale,
+            Width = 21 * scale,
+            Height = 21 * scale,
             Stretch = Stretch.Uniform,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center
-        });
+        };
+
+        var grid = new Grid();
+        grid.Children.Add(iconVisual);
 
         if (item.Id == "pen" && _xournalState.PenColor >= 0)
         {
@@ -393,10 +411,10 @@ public partial class ActionRingWindow : Window
                 Height = 9 * scale,
                 Fill = new SolidColorBrush(IntToColor(_xournalState.PenColor)),
                 Stroke = Brushes.White,
-                StrokeThickness = 1.2,
+                StrokeThickness = 1.25,
                 HorizontalAlignment = HorizontalAlignment.Right,
                 VerticalAlignment = VerticalAlignment.Bottom,
-                Margin = new Thickness(0, 0, 6 * scale, 6 * scale)
+                Margin = new Thickness(0, 0, 5.5 * scale, 5.5 * scale)
             });
         }
         else if (item.SubItems.Count > 0)
@@ -405,7 +423,7 @@ public partial class ActionRingWindow : Window
             {
                 Width = 4.5 * scale,
                 Height = 4.5 * scale,
-                Fill = new SolidColorBrush(Color.FromArgb(165, accent.R, accent.G, accent.B)),
+                Fill = new SolidColorBrush(Color.FromArgb(180, accent.R, accent.G, accent.B)),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Bottom,
                 Margin = new Thickness(0, 0, 0, 4.5 * scale)
@@ -426,10 +444,10 @@ public partial class ActionRingWindow : Window
             CornerRadius = new CornerRadius(size / 2.0),
             Background = new SolidColorBrush(isScrollLocked
                 ? Color.FromArgb(245, 70, 45, 14)
-                : (isActiveTool ? Color.FromArgb(245, 36, 48, 66) : Color.FromArgb(242, 33, 37, 48))),
+                : (isActiveTool ? Color.FromArgb(246, 35, 48, 66) : Color.FromArgb(245, 31, 36, 48))),
             BorderBrush = new SolidColorBrush(activeVis
-                ? Color.FromArgb(230, accent.R, accent.G, accent.B)
-                : Color.FromArgb(58, 255, 255, 255)),
+                ? Color.FromArgb(235, accent.R, accent.G, accent.B)
+                : Color.FromArgb(56, 255, 255, 255)),
             BorderThickness = new Thickness(activeVis ? 2.0 : 1.15),
             RenderTransformOrigin = new Point(0.5, 0.5),
             RenderTransform = tfGroup,
@@ -457,7 +475,7 @@ public partial class ActionRingWindow : Window
     private void OpenSubRing(int parentIndex)
     {
         if (_openSubParentIndex == parentIndex) return;
-        CloseSubRing();
+        CloseSubRingAnimated();
 
         if (parentIndex < 0 || parentIndex >= _mainNodes.Count) return;
         var parent = _mainNodes[parentIndex];
@@ -466,12 +484,14 @@ public partial class ActionRingWindow : Window
         _openSubParentIndex = parentIndex;
         double subSize = RingGeometry.SubBubbleSize * _activeScale;
 
+        var mainCenters = _mainNodes.Select(n => new RingGeometry.Point2D(n.AnchorX, n.AnchorY)).ToList();
         var positions = RingGeometry.GetSubRingCenters(
             _centerX, _centerY,
             parent.AnchorX, parent.AnchorY,
             parent.Item.SubItems.Count,
             0, 0, _workWidth, _workHeight,
-            _activeScale);
+            _activeScale,
+            mainCenters);
 
         for (int i = 0; i < parent.Item.SubItems.Count; i++)
         {
@@ -483,11 +503,28 @@ public partial class ActionRingWindow : Window
         }
     }
 
-    private void CloseSubRing()
+    private void CloseSubRingAnimated()
     {
+        if (_subNodes.Count > 0)
+        {
+            if (_settings.ReducedMotion)
+            {
+                SubRingLayer.Children.Clear();
+                _subNodes.Clear();
+            }
+            else
+            {
+                // Move current sub-bubbles cleanly to ExitingSubRingLayer for fluid spring collapse!
+                foreach (var sn in _subNodes)
+                {
+                    SubRingLayer.Children.Remove(sn.Visual);
+                    ExitingSubRingLayer.Children.Add(sn.Visual);
+                    _exitingSubNodes.Add(sn);
+                }
+                _subNodes.Clear();
+            }
+        }
         _openSubParentIndex = -1;
-        SubRingLayer.Children.Clear();
-        _subNodes.Clear();
     }
 
     private SubBubbleNode CreateSubNode(int index, RingSubItem sub, MainBubbleNode parent, double anchorX, double anchorY, double size)
@@ -504,7 +541,7 @@ public partial class ActionRingWindow : Window
                 Width = 22 * _activeScale,
                 Height = 22 * _activeScale,
                 Fill = new SolidColorBrush(swatch),
-                Stroke = new SolidColorBrush(Color.FromArgb(230, 255, 255, 255)),
+                Stroke = new SolidColorBrush(Color.FromArgb(232, 255, 255, 255)),
                 StrokeThickness = isActive ? 2.4 : 1.4,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
@@ -517,7 +554,7 @@ public partial class ActionRingWindow : Window
             {
                 Width = d,
                 Height = d,
-                Fill = new SolidColorBrush(Color.FromRgb(236, 241, 248)),
+                Fill = new SolidColorBrush(Color.FromRgb(238, 242, 248)),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -527,7 +564,7 @@ public partial class ActionRingWindow : Window
             child = new Path
             {
                 Data = Geometry.Parse(sub.ResolveIconPath()!),
-                Stroke = new SolidColorBrush(Color.FromRgb(236, 241, 248)),
+                Stroke = new SolidColorBrush(Color.FromRgb(238, 242, 248)),
                 StrokeThickness = 1.85,
                 StrokeStartLineCap = PenLineCap.Round,
                 StrokeEndLineCap = PenLineCap.Round,
@@ -553,7 +590,7 @@ public partial class ActionRingWindow : Window
             };
         }
 
-        var scaleTf = new ScaleTransform(_settings.ReducedMotion ? 1.0 : 0.55, _settings.ReducedMotion ? 1.0 : 0.55);
+        var scaleTf = new ScaleTransform(_settings.ReducedMotion ? 1.0 : 0.50, _settings.ReducedMotion ? 1.0 : 0.50);
         var offsetTf = new TranslateTransform(
             _settings.ReducedMotion ? 0 : (parent.AnchorX - anchorX),
             _settings.ReducedMotion ? 0 : (parent.AnchorY - anchorY));
@@ -566,7 +603,7 @@ public partial class ActionRingWindow : Window
             Width = size,
             Height = size,
             CornerRadius = new CornerRadius(size / 2.0),
-            Background = new SolidColorBrush(isActive ? Color.FromArgb(248, 42, 54, 72) : Color.FromArgb(242, 28, 32, 42)),
+            Background = new SolidColorBrush(isActive ? Color.FromArgb(250, 42, 55, 75) : Color.FromArgb(245, 26, 30, 40)),
             BorderBrush = new SolidColorBrush(isActive ? accent : Color.FromArgb(72, 255, 255, 255)),
             BorderThickness = new Thickness(isActive ? 2.0 : 1.15),
             Opacity = _settings.ReducedMotion ? 1.0 : 0.0,
@@ -592,7 +629,7 @@ public partial class ActionRingWindow : Window
             AnchorY = anchorY,
             AccentColor = accent,
             IsActiveVisual = isActive,
-            DelaySeconds = _settings.ReducedMotion ? 0 : Math.Min(index * 0.014, 0.095)
+            DelaySeconds = _settings.ReducedMotion ? 0 : Math.Min(index * 0.012, 0.085)
         };
         if (_settings.ReducedMotion)
         {
@@ -603,7 +640,7 @@ public partial class ActionRingWindow : Window
     }
 
     // =========================================================================
-    // 60fps+ Display-Synchronized Physics Loop (Active ONLY while ring visible)
+    // 60fps+ Display-Synchronized Physics Loop (Zero idle CPU when hidden!)
     // =========================================================================
     private void StartRenderLoop()
     {
@@ -633,11 +670,11 @@ public partial class ActionRingWindow : Window
         double speed = Math.Clamp(_settings.AnimationSpeed, 0.55, 1.80);
         double dt = Math.Clamp(rawDt, 0.001, 0.033) * speed;
 
-        // 1. Ring elastic open / close spring
+        // 1. Elastic open / close spring
         if (_isClosingAnimation)
         {
-            _ringOpenSpring.Step(0.74, stiffness: 520, damping: 32, dt);
-            _ringOpacitySpring.Step(0.0, stiffness: 420, damping: 34, dt);
+            _ringOpenSpring.Step(0.72, stiffness: 540, damping: 32, dt);
+            _ringOpacitySpring.Step(0.0, stiffness: 460, damping: 34, dt);
             ApplyRingRootTransform();
 
             if (_ringOpacitySpring.Value <= 0.03)
@@ -649,17 +686,17 @@ public partial class ActionRingWindow : Window
 
         if (!_settings.ReducedMotion)
         {
-            _ringOpenSpring.Step(1.0, stiffness: 460, damping: 25, dt); // subtle elastic pop-in!
-            _ringOpacitySpring.Step(_settings.RingOpacity, stiffness: 360, damping: 30, dt);
+            _ringOpenSpring.Step(1.0, stiffness: 480, damping: 25, dt);
+            _ringOpacitySpring.Step(_settings.RingOpacity, stiffness: 380, damping: 30, dt);
             ApplyRingRootTransform();
         }
 
         bool pullEnabled = _settings.MagneticPullEnabled && !_settings.ReducedMotion;
         double pullStrength = Math.Clamp(_settings.MagneticPullStrength, 0.0, 1.0);
 
-        // 2. Center hub spring
+        // 2. Center close hub spring
         bool centerHovered = _currentHit.Kind == RingHitTester.HitKind.CenterClose;
-        double targetCenterScale = centerHovered ? 1.12 : 1.0;
+        double targetCenterScale = centerHovered ? 1.13 : 1.0;
         var (cPullX, cPullY) = (centerHovered && pullEnabled && _hasPointer)
             ? RingHitTester.ComputeMagneticPull(_lastPointer.X, _lastPointer.Y, _centerX, _centerY, pullStrength, 4.0 * _activeScale)
             : (0.0, 0.0);
@@ -672,7 +709,7 @@ public partial class ActionRingWindow : Window
         }
         else
         {
-            _centerScaleSpring.Step(targetCenterScale, stiffness: 480, damping: 28, dt);
+            _centerScaleSpring.Step(targetCenterScale, stiffness: 480, damping: 27, dt);
             _centerPullXSpring.Step(cPullX, stiffness: 420, damping: 28, dt);
             _centerPullYSpring.Step(cPullY, stiffness: 420, damping: 28, dt);
         }
@@ -702,9 +739,9 @@ public partial class ActionRingWindow : Window
             }
             else
             {
-                n.ScaleSpring.Step(targetScale, stiffness: 500, damping: 27, dt);
-                n.PullXSpring.Step(tx, stiffness: 420, damping: 28, dt);
-                n.PullYSpring.Step(ty, stiffness: 420, damping: 28, dt);
+                n.ScaleSpring.Step(targetScale, stiffness: 510, damping: 26, dt);
+                n.PullXSpring.Step(tx, stiffness: 430, damping: 28, dt);
+                n.PullYSpring.Step(ty, stiffness: 430, damping: 28, dt);
             }
 
             n.ScaleTf.ScaleX = n.ScaleSpring.Value;
@@ -713,7 +750,7 @@ public partial class ActionRingWindow : Window
             n.PullTf.Y = n.PullYSpring.Value;
         }
 
-        // 4. Fluid sub-menu fan-out + sub-bubble hover scale & subtle magnetic pull
+        // 4. Active sub-menu fluid fan-out + hover scale & magnetic pull
         double maxSubPull = 4.2 * _activeScale;
         for (int i = 0; i < _subNodes.Count; i++)
         {
@@ -725,7 +762,7 @@ public partial class ActionRingWindow : Window
                 sn.AgeSeconds += dt;
                 if (sn.AgeSeconds >= sn.DelaySeconds)
                 {
-                    sn.FanSpring.Step(1.0, stiffness: 460, damping: 27, dt);
+                    sn.FanSpring.Step(1.0, stiffness: 480, damping: 26, dt);
                     double targetScale = hovered ? 1.18 : 1.0;
                     sn.ScaleSpring.Step(targetScale, stiffness: 520, damping: 27, dt);
                     sn.Visual.Opacity = Math.Clamp(sn.FanSpring.Value * 1.15, 0.0, 1.0);
@@ -735,8 +772,8 @@ public partial class ActionRingWindow : Window
                     ? RingHitTester.ComputeMagneticPull(_lastPointer.X, _lastPointer.Y, sn.AnchorX, sn.AnchorY, pullStrength, maxSubPull)
                     : (0.0, 0.0);
 
-                sn.PullXSpring.Step(stx, stiffness: 420, damping: 28, dt);
-                sn.PullYSpring.Step(sty, stiffness: 420, damping: 28, dt);
+                sn.PullXSpring.Step(stx, stiffness: 430, damping: 28, dt);
+                sn.PullYSpring.Step(sty, stiffness: 430, damping: 28, dt);
             }
             else
             {
@@ -749,6 +786,24 @@ public partial class ActionRingWindow : Window
 
             ApplySubNodeTransform(sn);
         }
+
+        // 5. Exiting sub-menu fluid collapse back into parent bubble
+        for (int i = _exitingSubNodes.Count - 1; i >= 0; i--)
+        {
+            var ex = _exitingSubNodes[i];
+            ex.FanSpring.Step(0.0, stiffness: 560, damping: 34, dt);
+            ex.ScaleSpring.Step(0.45, stiffness: 560, damping: 34, dt);
+            ex.PullXSpring.Step(0.0, stiffness: 560, damping: 34, dt);
+            ex.PullYSpring.Step(0.0, stiffness: 560, damping: 34, dt);
+            ex.Visual.Opacity = Math.Clamp(ex.FanSpring.Value, 0.0, 1.0);
+            ApplySubNodeTransform(ex);
+
+            if (ex.FanSpring.Value <= 0.04)
+            {
+                ExitingSubRingLayer.Children.Remove(ex.Visual);
+                _exitingSubNodes.RemoveAt(i);
+            }
+        }
     }
 
     private void ApplyRingRootTransform()
@@ -759,6 +814,7 @@ public partial class ActionRingWindow : Window
         double op = Math.Clamp(_ringOpacitySpring.Value, 0.0, 1.0);
         MainRingLayer.Opacity = op;
         SubRingLayer.Opacity = op;
+        ExitingSubRingLayer.Opacity = op;
     }
 
     private static void ApplySubNodeTransform(SubBubbleNode sn)
@@ -773,7 +829,7 @@ public partial class ActionRingWindow : Window
     }
 
     // =========================================================================
-    // Pure Anchor-Based Pointer Handling (Zero Hit-Test Offset!)
+    // Pure Immutable Anchor-Based Pointer Handling
     // =========================================================================
     private void RootBackdrop_MouseMove(object sender, MouseEventArgs e)
     {
@@ -791,13 +847,12 @@ public partial class ActionRingWindow : Window
             OnHitChanged(prev, hit);
         }
 
-        // Collapse sub-ring only if stylus moves outside BOTH the open parent bubble & the sub-ring corridor
         if (_openSubParentIndex >= 0 && hit.Kind != RingHitTester.HitKind.SubBubble)
         {
             bool hoveringOpenParent = hit.Kind == RingHitTester.HitKind.MainBubble && hit.Index == _openSubParentIndex;
             if (!hoveringOpenParent && !IsInsideSubCorridor(pt))
             {
-                CloseSubRing();
+                CloseSubRingAnimated();
                 RefreshMainVisualStates();
             }
         }
@@ -825,7 +880,6 @@ public partial class ActionRingWindow : Window
         {
             if (elapsed < 80) return;
             var main = _mainNodes[hit.Index].Item;
-            // Direct tap ALWAYS immediately activates the main icon & closes — never traps in sub-menu!
             TriggerAction(main.DirectAction, main.Label);
         }
         else if (hit.Kind == RingHitTester.HitKind.CenterClose)
@@ -843,7 +897,6 @@ public partial class ActionRingWindow : Window
         e.Handled = true;
         if (!_isOpen || _isClosingAnimation) return;
 
-        // Supports glide-and-release if pen went down before ring or dragged onto a sub-item
         if (_pointerDownOnOverlay)
         {
             _pointerDownOnOverlay = false;
@@ -861,9 +914,7 @@ public partial class ActionRingWindow : Window
     {
         e.Handled = true;
         if ((Environment.TickCount64 - _openedAtMs) >= 130)
-        {
             HideRing("outside_right_tap");
-        }
     }
 
     private RingHitTester.HitResult PerformAnchorHitTest(Point pt)
@@ -909,7 +960,7 @@ public partial class ActionRingWindow : Window
         if (_centerHub is not null)
         {
             _centerHub.BorderBrush = curr.Kind == RingHitTester.HitKind.CenterClose
-                ? new SolidColorBrush(Color.FromArgb(190, 248, 113, 113))
+                ? new SolidColorBrush(Color.FromArgb(200, 248, 113, 113))
                 : new SolidColorBrush(Color.FromArgb(72, 255, 255, 255));
         }
 
@@ -943,7 +994,7 @@ public partial class ActionRingWindow : Window
             {
                 _pendingSubParentIndex = -1;
                 _subRingHoverTimer.Stop();
-                CloseSubRing();
+                CloseSubRingAnimated();
             }
         }
         else if (curr.Kind == RingHitTester.HitKind.SubBubble && curr.Index >= 0 && curr.Index < _subNodes.Count)
@@ -969,17 +1020,17 @@ public partial class ActionRingWindow : Window
             {
                 n.Visual.BorderBrush = new SolidColorBrush(n.AccentColor);
                 n.Visual.BorderThickness = new Thickness(2.2);
-                n.Visual.Background = new SolidColorBrush(Color.FromArgb(250, 44, 51, 66));
+                n.Visual.Background = new SolidColorBrush(Color.FromArgb(252, 44, 52, 68));
             }
             else
             {
                 bool isScrollLocked = n.Item.IsScrollLockSlot && _scrollZoomLocked;
                 n.Visual.Background = new SolidColorBrush(isScrollLocked
                     ? Color.FromArgb(245, 70, 45, 14)
-                    : (n.IsActiveVisual ? Color.FromArgb(245, 36, 48, 66) : Color.FromArgb(242, 33, 37, 48)));
+                    : (n.IsActiveVisual ? Color.FromArgb(246, 35, 48, 66) : Color.FromArgb(245, 31, 36, 48)));
                 n.Visual.BorderBrush = new SolidColorBrush(n.IsActiveVisual
-                    ? Color.FromArgb(230, n.AccentColor.R, n.AccentColor.G, n.AccentColor.B)
-                    : Color.FromArgb(58, 255, 255, 255));
+                    ? Color.FromArgb(235, n.AccentColor.R, n.AccentColor.G, n.AccentColor.B)
+                    : Color.FromArgb(56, 255, 255, 255));
                 n.Visual.BorderThickness = new Thickness(n.IsActiveVisual ? 2.0 : 1.15);
             }
         }
@@ -995,13 +1046,13 @@ public partial class ActionRingWindow : Window
             {
                 sn.Visual.BorderBrush = new SolidColorBrush(sn.AccentColor);
                 sn.Visual.BorderThickness = new Thickness(2.2);
-                sn.Visual.Background = new SolidColorBrush(Color.FromArgb(252, 46, 54, 70));
+                sn.Visual.Background = new SolidColorBrush(Color.FromArgb(252, 46, 54, 72));
             }
             else
             {
                 sn.Visual.BorderBrush = new SolidColorBrush(sn.IsActiveVisual ? sn.AccentColor : Color.FromArgb(72, 255, 255, 255));
                 sn.Visual.BorderThickness = new Thickness(sn.IsActiveVisual ? 2.0 : 1.15);
-                sn.Visual.Background = new SolidColorBrush(sn.IsActiveVisual ? Color.FromArgb(248, 42, 54, 72) : Color.FromArgb(242, 28, 32, 42));
+                sn.Visual.Background = new SolidColorBrush(sn.IsActiveVisual ? Color.FromArgb(250, 42, 55, 75) : Color.FromArgb(245, 26, 30, 40));
             }
         }
     }
@@ -1049,9 +1100,16 @@ public partial class ActionRingWindow : Window
         double w = TooltipPill.DesiredSize.Width;
         double h = TooltipPill.DesiredSize.Height;
 
-        double topOffset = RingGeometry.OuterRingExtent * _activeScale + 10;
-        double ty = _centerY - topOffset - h;
-        if (ty < 12) ty = _centerY + topOffset + 10;
+        double topOffset = RingGeometry.OuterRingExtent * _activeScale + 12;
+        double candidateTopY = _centerY - topOffset - h;
+        double candidateBottomY = _centerY + topOffset + 12;
+
+        // Avoid colliding with an open sub-ring at the top of the ring
+        bool subNearTop = _subNodes.Any(s => s.AnchorY < _centerY - RingGeometry.MainRingRadius * _activeScale * 0.6);
+        double ty = (candidateTopY < 12 || (subNearTop && candidateBottomY + h <= _workHeight - 12))
+            ? candidateBottomY
+            : candidateTopY;
+        ty = Math.Clamp(ty, 10, Math.Max(10, _workHeight - h - 10));
 
         double tx = Math.Clamp(_centerX - w / 2.0, 12, Math.Max(12, _workWidth - w - 12));
         Canvas.SetLeft(TooltipPill, tx);
@@ -1062,7 +1120,7 @@ public partial class ActionRingWindow : Window
     {
         BlurRadius = 10,
         ShadowDepth = 2,
-        Opacity = 0.30,
+        Opacity = 0.28,
         Color = Colors.Black
     };
 

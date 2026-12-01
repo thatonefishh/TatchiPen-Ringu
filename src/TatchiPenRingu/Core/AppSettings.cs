@@ -12,11 +12,32 @@ public enum AppActivationMode
     Everywhere
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum StylusTriggerButton
+{
+    FirstBarrelButton,   // Front/lower barrel button (default: HID 0x44 BarrelSwitch, or auto-detected usage)
+    BackEraserButton,    // Back/upper eraser button (HID 0x45 Eraser / 0x3C Invert / 0x5A SecondaryBarrel)
+    BothButtons,         // Both barrel buttons pressed together
+    AnyBarrelButton      // Either primary (0x44) or secondary (0x5A) barrel button
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum StylusTriggerGesture
+{
+    HoverShortPress,     // Default: short press & release while hovering (Tip=0); tip contact cancels so right-click/writing stay 100% intact
+    HoverHold,           // Press & hold while hovering for HoldTriggerMs
+    HoverDoubleTap,      // Quickly double-tap the button while hovering
+    DoubleRightClick     // Legacy/mouse double right-click
+}
+
 public sealed class AppSettings
 {
     // Startup & Triggers
     public bool StartWithWindows { get; set; } = true;
     public bool TriggersEnabled { get; set; } = true;
+    public StylusTriggerButton TriggerButton { get; set; } = StylusTriggerButton.FirstBarrelButton;
+    public StylusTriggerGesture TriggerGesture { get; set; } = StylusTriggerGesture.HoverShortPress;
+    public ushort FirstButtonHidUsage { get; set; } = 0x44; // Default HP MPP 2.0 BarrelSwitch (auto-calibratable via Live Tester)
     public bool AllowMouseDoubleRightClick { get; set; } = true;
     public bool EnableFallbackHotkey { get; set; } = true; // Ctrl+Alt+Space
     public bool AutoOpenCompactKeyboardOnText { get; set; } = true;
@@ -27,19 +48,21 @@ public sealed class AppSettings
     public List<string> AllowedProcessNames { get; set; } = ["xournalpp"];
 
     // Trigger Sensitivity
-    public int DoubleTapWindowMs { get; set; } = 320;
-    public int HoverHoldArmWindowMs { get; set; } = 500;
-    public int SubRingHoverDelayMs { get; set; } = 100;
+    public int HoverShortPressMaxMs { get; set; } = 420;
+    public int HoldTriggerMs { get; set; } = 220;
+    public int DoubleTapWindowMs { get; set; } = 360;
+    public int HoverHoldArmWindowMs { get; set; } = 480;
+    public int SubRingHoverDelayMs { get; set; } = 90;
 
     // Appearance & Animations
     public double RingScale { get; set; } = 1.0;
     public double RingOpacity { get; set; } = 0.96;
     public string ThemeAccentHex { get; set; } = "#00C8A8";
     public bool ShowTooltips { get; set; } = true;
-    public double AnimationSpeed { get; set; } = 1.0; // 0.6 (relaxed) .. 1.6 (snappy)
+    public double AnimationSpeed { get; set; } = 1.0;
     public bool ReducedMotion { get; set; } = false;
     public bool MagneticPullEnabled { get; set; } = true;
-    public double MagneticPullStrength { get; set; } = 0.75; // 0.0 .. 1.0
+    public double MagneticPullStrength { get; set; } = 0.78;
 
     // Hardware Touchscreen Palm Guard State
     public string? TouchScreenInstanceId { get; set; }
@@ -63,7 +86,6 @@ public sealed class AppSettings
 
         return AllowedProcessNames.Any(p =>
             !string.IsNullOrWhiteSpace(p) &&
-            p.Trim().TrimEnd('.', 'e', 'x', 'E', 'X').Length > 0 &&
             NormalizeProcName(p).Equals(NormalizeProcName(processName), StringComparison.OrdinalIgnoreCase));
     }
 
@@ -87,6 +109,8 @@ public sealed class AppSettings
             var loaded = JsonSerializer.Deserialize<AppSettings>(json, JsonOpts) ?? new AppSettings();
             if (loaded.AllowedProcessNames is null || loaded.AllowedProcessNames.Count == 0)
                 loaded.AllowedProcessNames = ["xournalpp"];
+            if (loaded.FirstButtonHidUsage == 0)
+                loaded.FirstButtonHidUsage = 0x44;
             return loaded;
         }
         catch (Exception ex)

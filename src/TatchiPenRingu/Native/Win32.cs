@@ -16,10 +16,24 @@ public static class Win32
     public const int WM_LBUTTONUP = 0x0202;
     public const int WM_RBUTTONDOWN = 0x0204;
     public const int WM_RBUTTONUP = 0x0205;
-    public const int WM_MBUTTONDOWN = 0x0207;
-    public const int WM_MBUTTONUP = 0x0208;
     public const int WM_MOUSEWHEEL = 0x020A;
     public const int WM_MOUSEHWHEEL = 0x020E;
+
+    // Pointer messages (Windows Ink / GetPointerPenInfo)
+    public const int WM_POINTERUPDATE = 0x0245;
+    public const int WM_POINTERDOWN = 0x0246;
+    public const int WM_POINTERUP = 0x0247;
+    public const int WM_POINTERENTER = 0x0249;
+    public const int WM_POINTERLEAVE = 0x024A;
+
+    public const int PT_POINTER = 1;
+    public const int PT_TOUCH = 2;
+    public const int PT_PEN = 3;
+    public const int PT_MOUSE = 4;
+
+    public const uint PEN_FLAG_BARREL = 0x00000001;
+    public const uint PEN_FLAG_INVERTED = 0x00000002;
+    public const uint PEN_FLAG_ERASER = 0x00000004;
 
     // Keyboard messages
     public const int WM_KEYDOWN = 0x0100;
@@ -31,6 +45,7 @@ public static class Win32
     public const int WM_INPUT = 0x00FF;
     public const int WM_MOUSEACTIVATE = 0x0021;
     public const int MA_NOACTIVATE = 3;
+    public const int SW_RESTORE = 9;
 
     // Extended window styles
     public const int GWL_EXSTYLE = -20;
@@ -63,11 +78,11 @@ public static class Win32
     public const ushort VK_RETURN = 0x0D;
     public const ushort VK_SHIFT = 0x10;
     public const ushort VK_CONTROL = 0x11;
-    public const ushort VK_MENU = 0x12; // Alt
+    public const ushort VK_MENU = 0x12;
     public const ushort VK_ESCAPE = 0x1B;
     public const ushort VK_SPACE = 0x20;
-    public const ushort VK_PRIOR = 0x21; // PageUp
-    public const ushort VK_NEXT = 0x22;  // PageDown
+    public const ushort VK_PRIOR = 0x21;
+    public const ushort VK_NEXT = 0x22;
     public const ushort VK_END = 0x23;
     public const ushort VK_HOME = 0x24;
     public const ushort VK_LEFT = 0x25;
@@ -90,7 +105,7 @@ public static class Win32
     public const ushort VK_F11 = 0x7A;
     public const ushort VK_F12 = 0x7B;
 
-    // Raw Input constants
+    // Raw Input HID Digitizer Usages (Verified on HP Rechargeable MPP 2.0 Tilt Pen / ELAN2514)
     public const uint RID_INPUT = 0x10000003;
     public const uint RIDI_PREPARSEDDATA = 0x20000005;
     public const uint RIDEV_INPUTSINK = 0x00000100;
@@ -98,8 +113,11 @@ public static class Win32
     public const ushort HID_USAGE_PAGE_DIGITIZER = 0x0D;
     public const ushort HID_USAGE_DIGITIZER_PEN = 0x02;
     public const ushort HID_USAGE_IN_RANGE = 0x32;
+    public const ushort HID_USAGE_INVERT = 0x3C;
     public const ushort HID_USAGE_TIP_SWITCH = 0x42;
     public const ushort HID_USAGE_BARREL_SWITCH = 0x44;
+    public const ushort HID_USAGE_ERASER = 0x45;
+    public const ushort HID_USAGE_SECONDARY_BARREL = 0x5A;
 
     // WinEventHook
     public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
@@ -116,6 +134,7 @@ public static class Win32
 
     public delegate IntPtr LowLevelHookProc(int nCode, IntPtr wParam, IntPtr lParam);
     public delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT { public int X; public int Y; }
@@ -149,6 +168,39 @@ public static class Win32
         public uint flags;
         public uint time;
         public UIntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINTER_INFO
+    {
+        public int pointerType;
+        public uint pointerId;
+        public uint frameId;
+        public uint pointerFlags;
+        public IntPtr sourceDevice;
+        public IntPtr hwndTarget;
+        public POINT ptPixelLocation;
+        public POINT ptHimetricLocation;
+        public POINT ptPixelLocationRaw;
+        public POINT ptHimetricLocationRaw;
+        public uint dwTime;
+        public uint historyCount;
+        public int inputData;
+        public uint dwKeyStates;
+        public ulong PerformanceCount;
+        public int ButtonChangeType;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINTER_PEN_INFO
+    {
+        public POINTER_INFO pointerInfo;
+        public uint penFlags;
+        public uint penMask;
+        public uint pressure;
+        public uint rotation;
+        public int tiltX;
+        public int tiltY;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -281,10 +333,22 @@ public static class Win32
     public static extern bool SetForegroundWindow(IntPtr hWnd);
 
     [DllImport("user32.dll")]
+    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
     public static extern bool IsWindow(IntPtr hWnd);
 
     [DllImport("user32.dll")]
     public static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
 
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
@@ -325,6 +389,12 @@ public static class Win32
     [DllImport("user32.dll", SetLastError = true)]
     public static extern uint GetRawInputDeviceInfo(IntPtr hDevice, uint uiCommand, IntPtr pData, ref uint pcbSize);
 
+    [DllImport("user32.dll")]
+    public static extern bool GetPointerType(uint pointerId, out int pointerType);
+
+    [DllImport("user32.dll")]
+    public static extern bool GetPointerPenInfo(uint pointerId, out POINTER_PEN_INFO penInfo);
+
     [DllImport("hid.dll")]
     public static extern int HidP_GetUsages(
         int reportType,
@@ -338,6 +408,8 @@ public static class Win32
 
     [DllImport("user32.dll")]
     public static extern bool DestroyIcon(IntPtr hIcon);
+
+    public static uint GetPointerIdFromWParam(IntPtr wParam) => (uint)(wParam.ToInt64() & 0xFFFF);
 
     public static bool IsPenExtraInfo(UIntPtr extraInfo)
     {
@@ -365,16 +437,51 @@ public static class Win32
             using var proc = Process.GetProcessById((int)pid);
             return proc.ProcessName;
         }
-        catch
-        {
-            return null;
-        }
+        catch { return null; }
     }
 
     public static bool IsXournalWindow(IntPtr hwnd)
     {
         var name = GetProcessNameForWindow(hwnd);
         return name is not null && name.Equals("xournalpp", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static IntPtr FindWindowByProcessOrTitle(string? processName, string? titleContains)
+    {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((h, _) =>
+        {
+            if (!IsWindowVisible(h)) return true;
+
+            if (!string.IsNullOrWhiteSpace(processName))
+            {
+                var pName = GetProcessNameForWindow(h);
+                if (pName is not null && pName.Equals(processName, StringComparison.OrdinalIgnoreCase))
+                {
+                    var sb = new StringBuilder(256);
+                    GetWindowText(h, sb, sb.Capacity);
+                    if (sb.Length > 0)
+                    {
+                        found = h;
+                        return false;
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(titleContains))
+            {
+                var sb = new StringBuilder(256);
+                GetWindowText(h, sb, sb.Capacity);
+                if (sb.ToString().Contains(titleContains, StringComparison.OrdinalIgnoreCase))
+                {
+                    found = h;
+                    return false;
+                }
+            }
+
+            return true;
+        }, IntPtr.Zero);
+        return found;
     }
 
     public static (RECT WorkArea, double ScaleX, double ScaleY) GetMonitorMetricsAt(int screenX, int screenY)
@@ -399,4 +506,15 @@ public static class Win32
 
         return (mi.rcWork, scaleX, scaleY);
     }
+
+    public static string FormatHidUsageName(ushort usage) => usage switch
+    {
+        HID_USAGE_IN_RANGE => "InRange (0x32)",
+        HID_USAGE_INVERT => "Invert (0x3C)",
+        HID_USAGE_TIP_SWITCH => "Tip (0x42)",
+        HID_USAGE_BARREL_SWITCH => "Barrel 1 (0x44)",
+        HID_USAGE_ERASER => "Eraser (0x45)",
+        HID_USAGE_SECONDARY_BARREL => "Barrel 2 (0x5A)",
+        _ => $"0x{usage:X2}"
+    };
 }

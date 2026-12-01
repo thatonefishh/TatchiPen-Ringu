@@ -1,3 +1,6 @@
+using TatchiPenRingu.Core;
+using TatchiPenRingu.Native;
+
 namespace TatchiPenRingu.Input;
 
 public enum TriggerDecisionKind
@@ -11,6 +14,15 @@ public enum TriggerDecisionKind
     ReplayPendingSingleRightClick
 }
 
+public enum HidTriggerActionKind
+{
+    None,
+    ArmHoldTimer,
+    CancelHoldTimer,
+    OpenRing,
+    ToggleCloseRing
+}
+
 public readonly record struct TriggerDecision(
     TriggerDecisionKind Kind,
     int X = 0,
@@ -18,11 +30,21 @@ public readonly record struct TriggerDecision(
     int DeferMs = 0,
     string Reason = "");
 
+public readonly record struct HidTriggerDecision(
+    HidTriggerActionKind Kind,
+    int DeferMs = 0,
+    string Reason = "");
+
 /// <summary>
-/// Pure, deterministic, event-driven state machine for TatchiPen Ringu's stylus barrel-button triggers.
-/// Supports:
-///  1. Hover double-tap-and-hold Upper barrel button + screen tip touch (via HID Raw Input; 0ms delay on single right-click).
-///  2. Quick double-tap Right-click (smart deferral that preserves single right-click, right-drag, and right-hold).
+/// Pure, deterministic, event-driven state machine for TatchiPen Ringu's HP MPP 2.0 Tilt Pen triggers.
+///
+/// Works DIRECTLY from HID Raw Input (WM_INPUT / ELAN2514) so Xournal++'s native WM_POINTER handling
+/// can NEVER swallow or conflict with the stylus trigger:
+/// - Default: First (front/lower) barrel button via HoverShortPress (short press &amp; release while hovering, Tip=0).
+///   * Normal writing (Tip=1, button off) is 100% untouched.
+///   * Back/eraser button stays 100% free as eraser.
+///   * Holding first button + touching screen (Tip=1 during press) cancels hover trigger so right-click select/copy works with 0ms delay!
+/// - Configurable alternatives: HoverHold, HoverDoubleTap, DoubleRightClick, and Back / Both / Any button choices.
 /// </summary>
 public sealed class StylusTriggerEngine
 {
@@ -36,15 +58,24 @@ public sealed class StylusTriggerEngine
 
     private readonly object _lock = new();
 
+    // Trigger configuration
+    public StylusTriggerButton TriggerButton { get; set; } = StylusTriggerButton.FirstBarrelButton;
+    public StylusTriggerGesture TriggerGesture { get; set; } = StylusTriggerGesture.HoverShortPress;
+    public ushort FirstButtonHidUsage { get; set; } = Win32.HID_USAGE_BARREL_SWITCH; // 0x44
+
+    // Timing & movement thresholds
+    public int HoverShortPressMaxMs { get; set; } = 420;
+    public int HoldTriggerMs { get; set; } = 220;
     public int HoldFlushMs { get; set; } = 210;
     public int SecondTapWaitMs { get; set; } = 240;
     public int DoubleTapWindowMs { get; set; } = 360;
-    public int HoverDoubleTapWindowMs { get; set; } = 500;
+    public int HoverDoubleTapWindowMs { get; set; } = 480;
     public int HoverArmExpiryMs { get; set; } = 1500;
     public int DragThresholdPx { get; set; } = 12;
     public int DoubleTapRadiusPx { get; set; } = 34;
     public int PostOpenDebounceMs { get; set; } = 220;
 
+    // Mouse double-right-click state
     private RightButtonState _state = RightButtonState.Idle;
     private int _firstX;
     private int _firstY;
@@ -52,17 +83,22 @@ public sealed class StylusTriggerEngine
     private long _firstUpMs;
     private long _lastTriggerOpenMs = -10_000;
 
-    private bool _prevBarrelDown;
-    private int _hoverBarrelTaps;
-    private bool _sawReleaseAfterFirstTap;
-    private long _hoverFirstRiseMs;
+    // Direct HID pen button state
+    private bool _prevTargetBtnDown;
+    private bool _hidPressActive;
+    private bool _hidSawTipDuringPress;
+    private bool _hidHoldFiredForCurrentPress;
+    private long _hidPressStartedMs;
+    private int _hidHoverTapCount;
+    private bool _hidSawReleaseAfterTap1;
+    private long _hidFirstTapRiseMs;
+    private bool _isHoverArmedForTipTouch;
     private long _hoverArmedAtMs;
-    private long _hoverBarrelReleaseGraceUntilMs;
-    private bool _isHoverArmed;
+    private long _hoverReleaseGraceUntilMs;
 
     public bool IsHoverArmed
     {
-        get { lock (_lock) return _isHoverArmed; }
+        get { lock (_lock) return _isHoverArmedForTipTouch; }
     }
 
     public bool IsIdle
@@ -70,63 +106,243 @@ public sealed class StylusTriggerEngine
         get { lock (_lock) return _state == RightButtonState.Idle; }
     }
 
-    public void OnHidPenReport(bool inRange, bool tipDown, bool barrelDown, long nowMs)
+    public bool EvaluateTargetButtonDown(in HidPenSnapshot snap)
+    {
+        bool firstDown = FirstButtonHidUsage switch
+        {
+            Win32.HID_USAGE_BARREL_SWITCH => snap.Barrel1Down,
+            Win32.HID_USAGE_SECONDARY_BARREL => snap.Barrel2Down,
+            Win32.HID_USAGE_ERASER => snap.EraserDown,
+            Win32.HID_USAGE_INVERT => snap.InvertDown,
+            _ => snap.HasUsage(FirstButtonHidUsage)
+        };
+
+        bool backDown = FirstButtonHidUsage is Win32.HID_USAGE_ERASER or Win32.HID_USAGE_INVERT
+            ? (snap.Barrel1Down || snap.Barrel2Down)
+            : (snap.EraserDown || snap.InvertDown || snap.Barrel2Down);
+
+        return TriggerButton switch
+        {
+            StylusTriggerButton.FirstBarrelButton => firstDown,
+            StylusTriggerButton.BackEraserButton => backDown,
+            StylusTriggerButton.BothButtons => firstDown && backDown,
+            StylusTriggerButton.AnyBarrelButton => snap.Barrel1Down || snap.Barrel2Down,
+            _ => firstDown
+        };
+    }
+
+    /// <summary>
+    /// Processes a raw HID pen packet directly from ELAN2514 (WM_INPUT).
+    /// Returns an immediate HidTriggerDecision when the ring should open, close, or arm/cancel a hover-hold timer.
+    /// </summary>
+    public HidTriggerDecision OnHidPenSnapshot(in HidPenSnapshot snap, bool isTargetContext, bool ringCurrentlyOpen)
     {
         lock (_lock)
         {
-            if (!inRange)
+            long nowMs = snap.TimestampMs;
+
+            if (!snap.InRange)
             {
-                ResetHoverLocked();
-                _prevBarrelDown = false;
-                return;
+                bool hadPress = _hidPressActive;
+                ResetHidLocked();
+                _prevTargetBtnDown = false;
+                return hadPress ? new HidTriggerDecision(HidTriggerActionKind.CancelHoldTimer, 0, "out_of_range")
+                                : new HidTriggerDecision(HidTriggerActionKind.None);
             }
 
-            bool barrelRose = barrelDown && !_prevBarrelDown;
-            bool barrelFell = !barrelDown && _prevBarrelDown;
+            bool targetDown = EvaluateTargetButtonDown(in snap);
+            bool rose = targetDown && !_prevTargetBtnDown;
+            bool fell = !targetDown && _prevTargetBtnDown;
+            _prevTargetBtnDown = targetDown;
 
-            if (!tipDown)
+            // If user touches screen during an active hover press, mark tip contact so normal tip+button
+            // actions (right-click select/copy or back-button erasing) pass through untouched!
+            if (snap.TipDown && _hidPressActive)
             {
-                if (barrelRose)
+                _hidSawTipDuringPress = true;
+                if (TriggerGesture == StylusTriggerGesture.HoverHold && !_hidHoldFiredForCurrentPress)
                 {
-                    if (_hoverBarrelTaps == 1 && _sawReleaseAfterFirstTap && (nowMs - _hoverFirstRiseMs) <= HoverDoubleTapWindowMs)
+                    return new HidTriggerDecision(HidTriggerActionKind.CancelHoldTimer, 0, "tip_contact_cancelled_hold");
+                }
+            }
+
+            // While ring is already open: a quick hover tap of the trigger button cleanly toggles it closed
+            if (ringCurrentlyOpen)
+            {
+                if (rose && !snap.TipDown && (nowMs - _lastTriggerOpenMs) >= PostOpenDebounceMs)
+                {
+                    _hidPressActive = true;
+                    _hidSawTipDuringPress = false;
+                    _hidPressStartedMs = nowMs;
+                }
+                else if (fell && _hidPressActive)
+                {
+                    bool cleanTap = !_hidSawTipDuringPress && (nowMs - _hidPressStartedMs) <= HoverShortPressMaxMs;
+                    _hidPressActive = false;
+                    if (cleanTap && (nowMs - _lastTriggerOpenMs) >= PostOpenDebounceMs)
                     {
-                        _hoverBarrelTaps = 2;
-                        _isHoverArmed = true;
+                        return new HidTriggerDecision(HidTriggerActionKind.ToggleCloseRing, 0, "hid_button_toggle_close");
+                    }
+                }
+                return new HidTriggerDecision(HidTriggerActionKind.None);
+            }
+
+            if (!isTargetContext)
+            {
+                if (!targetDown) ResetHidLocked();
+                return new HidTriggerDecision(HidTriggerActionKind.None);
+            }
+
+            // Gesture 1 (DEFAULT): Hover Short Press — click & release barrel button while hovering (Tip=0)
+            if (TriggerGesture == StylusTriggerGesture.HoverShortPress)
+            {
+                if (rose && !snap.TipDown)
+                {
+                    _hidPressActive = true;
+                    _hidSawTipDuringPress = false;
+                    _hidPressStartedMs = nowMs;
+                }
+                else if (fell && _hidPressActive)
+                {
+                    long heldMs = nowMs - _hidPressStartedMs;
+                    bool hadTip = _hidSawTipDuringPress;
+                    _hidPressActive = false;
+                    _hidSawTipDuringPress = false;
+
+                    if (!hadTip && heldMs <= HoverShortPressMaxMs && (nowMs - _lastTriggerOpenMs) >= PostOpenDebounceMs)
+                    {
+                        _lastTriggerOpenMs = nowMs;
+                        return new HidTriggerDecision(HidTriggerActionKind.OpenRing, 0, $"hid_hover_short_press_{TriggerButton}");
+                    }
+                }
+                return new HidTriggerDecision(HidTriggerActionKind.None);
+            }
+
+            // Gesture 2: Hover Hold — hold barrel button while hovering for HoldTriggerMs (Tip=0)
+            if (TriggerGesture == StylusTriggerGesture.HoverHold)
+            {
+                if (rose && !snap.TipDown)
+                {
+                    _hidPressActive = true;
+                    _hidSawTipDuringPress = false;
+                    _hidHoldFiredForCurrentPress = false;
+                    _hidPressStartedMs = nowMs;
+                    return new HidTriggerDecision(HidTriggerActionKind.ArmHoldTimer, HoldTriggerMs, "arm_hid_hover_hold");
+                }
+                if (fell && _hidPressActive)
+                {
+                    _hidPressActive = false;
+                    _hidSawTipDuringPress = false;
+                    _hidHoldFiredForCurrentPress = false;
+                    return new HidTriggerDecision(HidTriggerActionKind.CancelHoldTimer, 0, "released_before_hold");
+                }
+                return new HidTriggerDecision(HidTriggerActionKind.None);
+            }
+
+            // Gesture 3: Hover Double-Tap — double-tap barrel button while hovering (Tip=0)
+            if (TriggerGesture == StylusTriggerGesture.HoverDoubleTap)
+            {
+                if (!snap.TipDown)
+                {
+                    if (rose)
+                    {
+                        if (_hidHoverTapCount == 1 && _hidSawReleaseAfterTap1 && (nowMs - _hidFirstTapRiseMs) <= HoverDoubleTapWindowMs)
+                        {
+                            _hidHoverTapCount = 0;
+                            _hidSawReleaseAfterTap1 = false;
+                            // Also arm tip-touch fallback for double-tap-and-hold+touch compatibility
+                            _isHoverArmedForTipTouch = false;
+                            if ((nowMs - _lastTriggerOpenMs) >= PostOpenDebounceMs)
+                            {
+                                _lastTriggerOpenMs = nowMs;
+                                return new HidTriggerDecision(HidTriggerActionKind.OpenRing, 0, $"hid_hover_double_tap_{TriggerButton}");
+                            }
+                        }
+                        else
+                        {
+                            _hidHoverTapCount = 1;
+                            _hidSawReleaseAfterTap1 = false;
+                            _hidFirstTapRiseMs = nowMs;
+                        }
+                    }
+                    else if (fell && _hidHoverTapCount == 1)
+                    {
+                        _hidSawReleaseAfterTap1 = true;
+                    }
+                }
+                else
+                {
+                    _hidHoverTapCount = 0;
+                    _hidSawReleaseAfterTap1 = false;
+                }
+                return new HidTriggerDecision(HidTriggerActionKind.None);
+            }
+
+            // Gesture 4: DoubleRightClick — also allow hover double-tap-and-hold + tip touch arming!
+            if (TriggerGesture == StylusTriggerGesture.DoubleRightClick && !snap.TipDown)
+            {
+                if (rose)
+                {
+                    if (_hidHoverTapCount == 1 && _hidSawReleaseAfterTap1 && (nowMs - _hidFirstTapRiseMs) <= HoverDoubleTapWindowMs)
+                    {
+                        _hidHoverTapCount = 2;
+                        _isHoverArmedForTipTouch = true;
                         _hoverArmedAtMs = nowMs;
-                        _hoverBarrelReleaseGraceUntilMs = 0;
+                        _hoverReleaseGraceUntilMs = 0;
                     }
                     else
                     {
-                        _hoverBarrelTaps = 1;
-                        _sawReleaseAfterFirstTap = false;
-                        _hoverFirstRiseMs = nowMs;
-                        _isHoverArmed = false;
+                        _hidHoverTapCount = 1;
+                        _hidSawReleaseAfterTap1 = false;
+                        _hidFirstTapRiseMs = nowMs;
+                        _isHoverArmedForTipTouch = false;
                     }
                 }
-                else if (barrelFell)
+                else if (fell)
                 {
-                    if (_hoverBarrelTaps == 1)
-                    {
-                        _sawReleaseAfterFirstTap = true;
-                    }
-                    else if (_isHoverArmed)
-                    {
-                        _hoverBarrelReleaseGraceUntilMs = nowMs + 180;
-                    }
+                    if (_hidHoverTapCount == 1) _hidSawReleaseAfterTap1 = true;
+                    else if (_isHoverArmedForTipTouch) _hoverReleaseGraceUntilMs = nowMs + 180;
                 }
 
-                if (_isHoverArmed)
+                if (_isHoverArmedForTipTouch &&
+                    ((nowMs - _hoverArmedAtMs) > HoverArmExpiryMs || (_hoverReleaseGraceUntilMs > 0 && nowMs > _hoverReleaseGraceUntilMs)))
                 {
-                    if ((nowMs - _hoverArmedAtMs) > HoverArmExpiryMs ||
-                        (_hoverBarrelReleaseGraceUntilMs > 0 && nowMs > _hoverBarrelReleaseGraceUntilMs))
-                    {
-                        ResetHoverLocked();
-                    }
+                    ResetHidLocked();
                 }
             }
 
-            _prevBarrelDown = barrelDown;
+            return new HidTriggerDecision(HidTriggerActionKind.None);
         }
+    }
+
+    public HidTriggerDecision OnHidHoldTimerElapsed(long nowMs, bool isTargetContext, bool ringCurrentlyOpen)
+    {
+        lock (_lock)
+        {
+            if (ringCurrentlyOpen || !isTargetContext || TriggerGesture != StylusTriggerGesture.HoverHold)
+                return new HidTriggerDecision(HidTriggerActionKind.None);
+
+            if (_hidPressActive && !_hidSawTipDuringPress && !_hidHoldFiredForCurrentPress &&
+                (nowMs - _hidPressStartedMs) >= HoldTriggerMs &&
+                (nowMs - _lastTriggerOpenMs) >= PostOpenDebounceMs)
+            {
+                _hidHoldFiredForCurrentPress = true;
+                _lastTriggerOpenMs = nowMs;
+                return new HidTriggerDecision(HidTriggerActionKind.OpenRing, 0, $"hid_hover_hold_{TriggerButton}");
+            }
+
+            return new HidTriggerDecision(HidTriggerActionKind.None);
+        }
+    }
+
+    /// <summary>
+    /// Backward-compatible helper for hover-arm tests &amp; mouse double-right-click trigger.
+    /// </summary>
+    public void OnHidPenReport(bool inRange, bool tipDown, bool barrelDown, long nowMs)
+    {
+        var snap = new HidPenSnapshot(inRange, tipDown, barrelDown, false, false, false,
+            barrelDown ? [Win32.HID_USAGE_BARREL_SWITCH] : [], nowMs);
+        OnHidPenSnapshot(in snap, isTargetContext: true, ringCurrentlyOpen: false);
     }
 
     public TriggerDecision OnRightDown(int x, int y, bool isTargetContext, long nowMs)
@@ -141,7 +357,7 @@ public sealed class StylusTriggerEngine
 
             if (isTargetContext && IsHoverArmedValidLocked(nowMs))
             {
-                ResetHoverLocked();
+                ResetHidLocked();
                 _state = RightButtonState.SuppressingTriggerUp;
                 _lastTriggerOpenMs = nowMs;
                 return new TriggerDecision(TriggerDecisionKind.ConsumeAndOpenRing, x, y, 0, "hover_double_tap_hold");
@@ -176,7 +392,7 @@ public sealed class StylusTriggerEngine
                 {
                     _state = RightButtonState.SuppressingTriggerUp;
                     _lastTriggerOpenMs = nowMs;
-                    ResetHoverLocked();
+                    ResetHidLocked();
                     return new TriggerDecision(TriggerDecisionKind.ConsumeAndOpenRing, x, y, 0, "quick_double_right_tap");
                 }
 
@@ -186,9 +402,7 @@ public sealed class StylusTriggerEngine
             }
 
             if (_state == RightButtonState.SuppressingTriggerUp)
-            {
                 return new TriggerDecision(TriggerDecisionKind.ConsumeOnly, x, y, 0, "suppressing_extra_down");
-            }
 
             return new TriggerDecision(TriggerDecisionKind.PassThrough, x, y);
         }
@@ -270,33 +484,31 @@ public sealed class StylusTriggerEngine
         lock (_lock)
         {
             _state = RightButtonState.Idle;
-            ResetHoverLocked();
+            ResetHidLocked();
         }
     }
 
     private bool IsHoverArmedValidLocked(long nowMs)
     {
-        if (!_isHoverArmed) return false;
-        if ((nowMs - _hoverArmedAtMs) > HoverArmExpiryMs)
+        if (!_isHoverArmedForTipTouch) return false;
+        if ((nowMs - _hoverArmedAtMs) > HoverArmExpiryMs || (_hoverReleaseGraceUntilMs > 0 && nowMs > _hoverReleaseGraceUntilMs))
         {
-            ResetHoverLocked();
-            return false;
-        }
-        if (_hoverBarrelReleaseGraceUntilMs > 0 && nowMs > _hoverBarrelReleaseGraceUntilMs)
-        {
-            ResetHoverLocked();
+            ResetHidLocked();
             return false;
         }
         return true;
     }
 
-    private void ResetHoverLocked()
+    private void ResetHidLocked()
     {
-        _hoverBarrelTaps = 0;
-        _sawReleaseAfterFirstTap = false;
-        _isHoverArmed = false;
+        _hidPressActive = false;
+        _hidSawTipDuringPress = false;
+        _hidHoldFiredForCurrentPress = false;
+        _hidHoverTapCount = 0;
+        _hidSawReleaseAfterTap1 = false;
+        _isHoverArmedForTipTouch = false;
         _hoverArmedAtMs = 0;
-        _hoverBarrelReleaseGraceUntilMs = 0;
+        _hoverReleaseGraceUntilMs = 0;
     }
 
     private static int DistanceSquared(int x1, int y1, int x2, int y2)

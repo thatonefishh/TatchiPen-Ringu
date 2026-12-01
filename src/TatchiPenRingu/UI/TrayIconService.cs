@@ -15,6 +15,7 @@ public sealed class TrayIconService : IDisposable
     private bool _disposed;
 
     public event Action? OpenSettingsRequested;
+    public event Action? OpenTesterRequested;
     public event Action? OpenEditorRequested;
     public event Action? TestRingRequested;
     public event Action? ToggleScrollLockRequested;
@@ -29,6 +30,7 @@ public sealed class TrayIconService : IDisposable
 
         var menu = new ContextMenuStrip();
         menu.Items.Add("Open TatchiPen Ringu Settings", null, (_, _) => OpenSettingsRequested?.Invoke());
+        menu.Items.Add("Stylus Button Tester & Trigger...", null, (_, _) => OpenTesterRequested?.Invoke());
         menu.Items.Add("Edit Ring & Sub-Menus...", null, (_, _) => OpenEditorRequested?.Invoke());
         menu.Items.Add("Show Action Ring Now (Ctrl+Alt+Space)", null, (_, _) => TestRingRequested?.Invoke());
         menu.Items.Add(new ToolStripSeparator());

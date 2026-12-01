@@ -17,6 +17,7 @@ public partial class App : Application
     private XournalBridgeService? _bridge;
     private TouchKeyboardService? _touchKeyboard;
     private ClipboardService? _clipboard;
+    private AppLauncherService? _appLauncher;
     private ScrollZoomLockService? _scrollLock;
     private AutoUpdateService? _updater;
     private ActionRingWindow? _ringWindow;
@@ -76,6 +77,7 @@ public partial class App : Application
         _bridge = new XournalBridgeService();
         _touchKeyboard = new TouchKeyboardService();
         _clipboard = new ClipboardService();
+        _appLauncher = new AppLauncherService();
         _updater = new AutoUpdateService();
 
         _inputHook = new InputHookService(Dispatcher, _settings);
@@ -96,7 +98,8 @@ public partial class App : Application
 
         _trayIcon = new TrayIconService();
         _trayIcon.OpenSettingsRequested += () => ShowMainWindow(tabIndex: 0);
-        _trayIcon.OpenEditorRequested += () => ShowMainWindow(tabIndex: 1);
+        _trayIcon.OpenTesterRequested += () => ShowMainWindow(tabIndex: 1);
+        _trayIcon.OpenEditorRequested += () => ShowMainWindow(tabIndex: 2);
         _trayIcon.TestRingRequested += ShowTestRingAtCursor;
         _trayIcon.ToggleScrollLockRequested += async () =>
         {
@@ -119,7 +122,7 @@ public partial class App : Application
         };
         _trayIcon.CheckUpdatesRequested += async () =>
         {
-            ShowMainWindow(tabIndex: 3);
+            ShowMainWindow(tabIndex: 4);
             if (_mainWindow is not null) await _mainWindow.TriggerUpdateCheckAsync();
         };
         _trayIcon.ExitRequested += () =>
@@ -158,7 +161,8 @@ public partial class App : Application
             _ = Dispatcher.BeginInvoke(() =>
             {
                 if (msg == "SHOW_SETTINGS") ShowMainWindow(0);
-                else if (msg == "SHOW_EDITOR") ShowMainWindow(1);
+                else if (msg == "SHOW_TESTER") ShowMainWindow(1);
+                else if (msg == "SHOW_EDITOR") ShowMainWindow(2);
                 else if (msg == "SHOW_RING") ShowTestRingAtCursor();
             });
         };
@@ -167,10 +171,7 @@ public partial class App : Application
         _trayIcon.UpdateState(_scrollLock.IsLocked, _settings.TriggersEnabled);
 
         bool startMinimized = e.Args.Any(a => a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
-        if (!startMinimized)
-        {
-            ShowMainWindow(0);
-        }
+        if (!startMinimized) ShowMainWindow(0);
 
         if (e.Args.Any(a => a.Equals("--show-ring", StringComparison.OrdinalIgnoreCase)))
         {
@@ -245,7 +246,7 @@ public partial class App : Application
 
     private async void OnRingActionSelected(RingAction action, string label)
     {
-        if (_bridge is null || _touchKeyboard is null || _clipboard is null || _scrollLock is null || _settings is null)
+        if (_bridge is null || _touchKeyboard is null || _clipboard is null || _appLauncher is null || _scrollLock is null || _settings is null)
             return;
 
         await Task.Delay(24);
@@ -260,6 +261,10 @@ public partial class App : Application
 
                 case RingActionKind.CustomShortcut:
                     await _bridge.ExecuteCustomShortcutAsync(_targetForegroundHwnd, action.Shortcut);
+                    break;
+
+                case RingActionKind.OpenUrlOrApp:
+                    await _appLauncher.OpenUrlOrAppAsync(action.UrlOrApp, action.WindowMatch);
                     break;
 
                 case RingActionKind.ToggleScrollZoomLock:

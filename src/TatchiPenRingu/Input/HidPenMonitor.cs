@@ -5,6 +5,34 @@ using TatchiPenRingu.Native;
 
 namespace TatchiPenRingu.Input;
 
+public readonly record struct HidPenSnapshot(
+    bool InRange,
+    bool TipDown,
+    bool Barrel1Down,      // HID Usage 0x44 (BarrelSwitch)
+    bool Barrel2Down,      // HID Usage 0x5A (SecondaryBarrelSwitch)
+    bool EraserDown,       // HID Usage 0x45 (Eraser)
+    bool InvertDown,       // HID Usage 0x3C (Invert)
+    ushort[] ActiveUsages,
+    long TimestampMs)
+{
+    public bool HasUsage(ushort usage)
+    {
+        if (ActiveUsages is null) return false;
+        for (int i = 0; i < ActiveUsages.Length; i++)
+        {
+            if (ActiveUsages[i] == usage) return true;
+        }
+        return false;
+    }
+
+    public bool IsBackOrEraserDown => EraserDown || InvertDown || Barrel2Down;
+}
+
+/// <summary>
+/// Event-driven HID Raw Input monitor for Digitizer Pen (UsagePage 0x0D, Usage 0x02).
+/// Receives EVERY pen packet directly from Windows HID (e.g. HP Rechargeable MPP 2.0 Tilt Pen / ELAN2514)
+/// even when Xournal++ consumes WM_POINTER* natively. Zero polling, minimal overhead.
+/// </summary>
 public sealed class HidPenMonitor : IDisposable
 {
     private HwndSource? _hwndSource;
@@ -12,7 +40,7 @@ public sealed class HidPenMonitor : IDisposable
     private readonly ushort[] _usageBuffer = new ushort[32];
     private bool _disposed;
 
-    public event Action<bool, bool, bool, long>? PenReportReceived;
+    public event Action<HidPenSnapshot>? PenSnapshotReceived;
     public bool IsRegistered { get; private set; }
 
     public void Start()
@@ -112,19 +140,29 @@ public sealed class HidPenMonitor : IDisposable
 
                     bool inRange = false;
                     bool tipDown = false;
-                    bool barrelDown = false;
+                    bool barrel1 = false;
+                    bool barrel2 = false;
+                    bool eraser = false;
+                    bool invert = false;
 
+                    var active = usageLen > 0 ? new ushort[usageLen] : [];
                     for (uint u = 0; u < usageLen; u++)
                     {
-                        switch (_usageBuffer[u])
+                        ushort code = _usageBuffer[u];
+                        active[u] = code;
+                        switch (code)
                         {
                             case Win32.HID_USAGE_IN_RANGE: inRange = true; break;
                             case Win32.HID_USAGE_TIP_SWITCH: tipDown = true; break;
-                            case Win32.HID_USAGE_BARREL_SWITCH: barrelDown = true; break;
+                            case Win32.HID_USAGE_BARREL_SWITCH: barrel1 = true; break;
+                            case Win32.HID_USAGE_SECONDARY_BARREL: barrel2 = true; break;
+                            case Win32.HID_USAGE_ERASER: eraser = true; break;
+                            case Win32.HID_USAGE_INVERT: invert = true; break;
                         }
                     }
 
-                    PenReportReceived?.Invoke(inRange, tipDown, barrelDown, nowMs);
+                    PenSnapshotReceived?.Invoke(new HidPenSnapshot(
+                        inRange, tipDown, barrel1, barrel2, eraser, invert, active, nowMs));
                 }
             }
             finally

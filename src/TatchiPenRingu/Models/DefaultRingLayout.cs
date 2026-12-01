@@ -19,6 +19,7 @@ public static class IconLibrary
         new("lock_closed", "Lock", "M7 11V7a5 5 0 0 1 10 0v4 M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2Z"),
         new("keyboard", "Keyboard", "M2 6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z M6 8h.01 M10 8h.01 M14 8h.01 M18 8h.01 M6 12h.01 M10 12h.01 M14 12h.01 M18 12h.01 M7 16h10"),
         new("clipboard", "Clipboard", "M9 2h6a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1Z M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2 M9 12h6 M9 16h4"),
+        new("gemini", "Gemini AI", "M12 2C12.7 7.3 16.7 11.3 22 12C16.7 12.7 12.7 16.7 12 22C11.3 16.7 7.3 12.7 2 12C7.3 11.3 11.3 7.3 12 2Z"),
         new("text", "Text (T)", "M4 7V4h16v3 M9 20h6 M12 4v16"),
         new("undo", "Undo", "M3 7v6h6 M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"),
         new("redo", "Redo", "M21 7v6h-6 M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3L21 13"),
@@ -47,6 +48,7 @@ public static class IconLibrary
         new("zoom_in", "Zoom In", "M11 4a7 7 0 1 0 0 14 7 7 0 1 0 0-14Z M20 20l-4-4 M11 8v6 M8 11h6"),
         new("zoom_out", "Zoom Out", "M11 4a7 7 0 1 0 0 14 7 7 0 1 0 0-14Z M20 20l-4-4 M8 11h6"),
         new("object", "Select Object", "M5 4l7 16 2.5-6.5L21 11Z"),
+        new("globe", "Web / App", "M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20Z M2 12h20 M12 2a15 15 0 0 1 0 20 M12 2a15 15 0 0 0 0 20"),
         new("bolt", "Shortcut / Quick Action", "M13 2 3 14h9l-1 8 10-12h-9l1-8Z"),
         new("star", "Star", "M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21 7 14.2 2 9.3l6.9-1Z")
     ];
@@ -245,6 +247,20 @@ public static class DefaultRingLayout
                 new RingSubItem { Id = "zm_in", Label = "Zoom In", IconKey = "zoom_in", AccentHex = "#F59E0B", Action = new RingAction { Command = "zoom_in" } },
                 new RingSubItem { Id = "zm_out", Label = "Zoom Out", IconKey = "zoom_out", AccentHex = "#F59E0B", Action = new RingAction { Command = "zoom_out" } }
             ]
+        },
+        new RingMainItem
+        {
+            Id = "gemini",
+            Label = "Gemini",
+            SubLabel = "Google Gemini AI",
+            IconKey = "gemini",
+            AccentHex = "#6E9CFF",
+            DirectAction = new RingAction
+            {
+                Kind = RingActionKind.OpenUrlOrApp,
+                UrlOrApp = "https://gemini.google.com",
+                WindowMatch = "Gemini"
+            }
         },
         new RingMainItem
         {

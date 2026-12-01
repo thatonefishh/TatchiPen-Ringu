@@ -58,8 +58,7 @@ public static class XournalConfigManager
             var disabledList = SplitCsv((string?)disabledProp?.Attribute("value"));
 
             bool needsUpdate = !enabledList.Contains(BridgePluginName, StringComparer.Ordinal)
-                               || disabledList.Contains(BridgePluginName, StringComparer.Ordinal)
-                               || enabledList.Contains("SakiWaBridge", StringComparer.Ordinal);
+                               || disabledList.Contains(BridgePluginName, StringComparer.Ordinal);
 
             if (!needsUpdate)
             {
@@ -72,7 +71,6 @@ public static class XournalConfigManager
             File.Copy(settingsPath, backupPath, overwrite: true);
             AppLogger.Info($"Created Xournal++ settings backup: {backupPath}");
 
-            enabledList.RemoveAll(x => string.Equals(x, "SakiWaBridge", StringComparison.Ordinal));
             if (!enabledList.Contains(BridgePluginName, StringComparer.Ordinal))
                 enabledList.Add(BridgePluginName);
             disabledList.RemoveAll(x => string.Equals(x, BridgePluginName, StringComparison.Ordinal));
